@@ -15,6 +15,7 @@ During development, Vite proxies `/api` requests to Flask at `http://localhost:5
 - Research records are fetched from public APIs; availability and abstracts vary.
 - The Datasets tab finds public, ungated Hugging Face datasets and ranks them with the free `sentence-transformers/all-MiniLM-L12-v2` model. The model downloads on first use and then runs locally. Dataset licenses and download conditions vary; review each dataset card before using or redistributing data.
 - Dataset search API: `GET /api/datasets/search?q=<topic>`.
+- Document ingestion accepts one PDF or HTML file (`POST /api/documents/upload`, multipart field `file`) or a public HTTP(S) URL (`POST /api/documents/ingest-url`, JSON `{ "url": "..." }`). Documents are limited to 10 MB and PDFs to 500 pages. `GET /api/documents/<id>` returns extraction status, metadata, full text, and page/section records; `GET /api/documents?q=<text>` searches extracted text. MySQL stores searchable documents and sections; in-memory demo mode is used when MySQL is unavailable.
 - Similarity is semantic similarity, **not novelty**.
 - Limitation/gap/score outputs are explicitly heuristic AI-assisted prototypes, not validated scientific measurements. Missing source facts are shown as unavailable.
 - GitHub discovery is a live repository search and is best-effort.
