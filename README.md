@@ -7,9 +7,9 @@ A full-stack starter implementation: React + Vite + Tailwind + Recharts frontend
 2. Create a database and run `mysql -u root -p < database/schema.sql`.
 3. Backend: `cd backend && python -m venv .venv && source .venv/bin/activate` (Windows: `.venv\\Scripts\\activate`), `pip install -r requirements.txt`, `python app.py`.
 4. Frontend: `cd frontend && npm install && npm run dev`.
-5. Open the Vite URL (normally http://localhost:5173).
+5. Open the Vite URL.
 
-During development, Vite proxies `/api` requests to Flask at `http://localhost:5000`, avoiding browser cross-origin errors. For a separately hosted frontend, set `VITE_API_URL` in `frontend/.env` to the Flask API origin and configure `CORS_ORIGINS` in `backend/.env`.
+During development, Vite proxies `/api` requests to Flask at , avoiding browser cross-origin errors. For a separately hosted frontend, set `VITE_API_URL` in `frontend/.env` to the Flask API origin and configure `CORS_ORIGINS` in `backend/.env`.
 
 ## Notes
 - Research records are fetched from public APIs; availability and abstracts vary.
