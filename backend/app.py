@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 
@@ -10,12 +11,23 @@ from reportlab.pdfgen import canvas
 from werkzeug.exceptions import RequestEntityTooLarge
 from config import Config
 from services.analysis import analyze
+from services.claim_verification import (
+    METHODOLOGY as CLAIM_VERIFICATION_METHODOLOGY,
+    citation_identity,
+    select_evidence,
+    verification_result,
+)
 from services.document_ingestion import (
     DocumentIngestionError,
     MAX_DOCUMENT_BYTES,
     extract_document,
     fetch_public_document,
 )
+from services.evaluation import (
+    calculate_evaluation,
+    validate_evaluation_evidence,
+)
+from services.recommendations import generate_recommendations
 
 app = Flask(__name__)
 app.config.from_object(Config)
@@ -31,8 +43,16 @@ def db():
 _demo_snapshots = []
 _demo_sources = {}
 _demo_evidence = []
+_demo_verifications = []
+_demo_evidence_reviews = []
+_demo_recommendations = {}
+_demo_recommendation_decisions = []
 _demo_documents = {}
-_demo_ids = {'snapshot': 0, 'source': 0, 'evidence': 0, 'claim': 0}
+_demo_ids = {
+    'snapshot': 0, 'source': 0, 'evidence': 0, 'claim': 0,
+    'verification': 0, 'review': 0, 'recommendation': 0,
+    'recommendation_decision': 0,
+}
 _demo_document_id = 0
 
 
@@ -229,6 +249,401 @@ def _document_response(document, include_text=True):
     if include_text:
         result['full_text'] = document.get('full_text', '')
     return result
+
+
+def _source_from_document(document):
+    authors = document.get('authors') or []
+    if isinstance(authors, str):
+        authors = _decode_json(authors)
+    return {
+        'id': None,
+        'title': document.get('title') or document.get('filename') or 'Untitled source',
+        'authors': authors or [],
+        'year': document.get('year'),
+        'doi': document.get('doi'),
+        'url': document.get('source_url'),
+        'abstract': document.get('abstract'),
+        'source_provider': 'document_ingestion',
+    }
+
+
+def _document_passages(document, sections):
+    source = _source_from_document(document)
+    passages = []
+    for section in sections:
+        section_name = (section.get('section') or section.get('section_title') or 'Document').strip()
+        page_number = section.get('page_number')
+        location = f'Page {page_number}, section {section_name}' if page_number else f'Section {section_name}'
+        passages.append({
+            'quoted_text': section.get('text') or section.get('content') or '',
+            'page_or_section': location[:500],
+            'claim_type': 'claim_support',
+            'source': source,
+            'document_id': document.get('id'),
+        })
+    return passages
+
+
+def _demo_verification_passages():
+    passages = []
+    for document in _demo_documents.values():
+        if document.get('status') != 'completed':
+            continue
+        sections = document.get('sections') or [{
+            'section': 'Document',
+            'page_number': None,
+            'text': document.get('full_text', ''),
+        }]
+        passages.extend(_document_passages(document, sections))
+    for evidence in _demo_evidence:
+        passages.append({
+            'quoted_text': evidence['quoted_text'],
+            'page_or_section': evidence['page_or_section'],
+            'claim_type': evidence['claim_type'],
+            'source_id': evidence['source_id'],
+            'source': evidence['source'],
+            '_existing_evidence_id': evidence['id'],
+        })
+    return passages
+
+
+def _mysql_verification_passages(cursor, claim_text):
+    cursor.execute(
+        'SELECT d.id AS document_id, d.title, d.filename, d.source_url, d.authors, d.year, d.doi, '
+        'd.abstract, s.section_title, s.page_number, LEFT(s.content, 50000) AS content '
+        'FROM document_sections s JOIN ingested_documents d ON d.id=s.document_id '
+        'WHERE d.status=%s AND (MATCH(s.content) AGAINST(%s IN NATURAL LANGUAGE MODE) '
+        'OR MATCH(d.full_text) AGAINST(%s IN NATURAL LANGUAGE MODE) OR d.title LIKE %s) '
+        'ORDER BY d.created_at DESC LIMIT 100',
+        ('completed', claim_text, claim_text, f'%{claim_text[:150]}%'),
+    )
+    passages = []
+    for row in cursor.fetchall():
+        sections = [{
+            'section_title': row['section_title'],
+            'page_number': row['page_number'],
+            'content': row['content'],
+        }]
+        document = {
+            'id': row['document_id'],
+            'title': row['title'],
+            'filename': row['filename'],
+            'source_url': row['source_url'],
+            'authors': row['authors'],
+            'year': row['year'],
+            'doi': row['doi'],
+            'abstract': row['abstract'],
+        }
+        passages.extend(_document_passages(document, sections))
+    cursor.execute(
+        'SELECT e.id AS evidence_id, e.source_id, e.quoted_text, e.page_or_section, e.claim_type, '
+        's.title, s.authors, s.year, s.doi, s.url, s.abstract, s.source_provider '
+        'FROM evidence_records e JOIN evidence_sources s ON s.id=e.source_id '
+        'ORDER BY e.created_at DESC LIMIT 200'
+    )
+    for row in cursor.fetchall():
+        passages.append({
+            'quoted_text': row['quoted_text'],
+            'page_or_section': row['page_or_section'],
+            'claim_type': row['claim_type'],
+            'source_id': row['source_id'],
+            'source': {
+                'id': row['source_id'],
+                'title': row['title'],
+                'authors': _decode_json(row['authors']) or [],
+                'year': row['year'],
+                'doi': row['doi'],
+                'url': row['url'],
+                'abstract': row['abstract'],
+                'source_provider': row['source_provider'],
+            },
+            '_existing_evidence_id': row['evidence_id'],
+        })
+    return passages
+
+
+def _normalized_doi(value):
+    value = (value or '').strip().casefold()
+    for prefix in ('https://doi.org/', 'http://doi.org/', 'https://dx.doi.org/', 'http://dx.doi.org/'):
+        if value.startswith(prefix):
+            return value[len(prefix):]
+    return value
+
+
+def _normalized_quote(value):
+    return ' '.join((value or '').casefold().split())
+
+
+def _demo_evaluation_records(evidence_ids):
+    latest_reviews = {}
+    for review in reversed(_demo_evidence_reviews):
+        latest_reviews.setdefault(review['evidence_id'], review['decision'])
+    verified_evidence = {}
+    for verification in reversed(_demo_verifications):
+        if verification['status'] != 'verified':
+            continue
+        for evidence in verification['evidence']:
+            verified_evidence.setdefault(
+                evidence['id'], evidence.get('relevance_score', evidence.get('confidence', 0))
+            )
+    records = {}
+    for evidence in _demo_evidence:
+        if evidence['id'] not in evidence_ids:
+            continue
+        records[evidence['id']] = {
+            'source_id': evidence['source_id'],
+            'confidence': evidence.get('confidence', 0),
+            'review_decision': latest_reviews.get(evidence['id']),
+            'verification_status': 'verified' if evidence['id'] in verified_evidence else None,
+            'verification_relevance': verified_evidence.get(evidence['id'], 0),
+        }
+    return records
+
+
+def _load_evaluation_records(assignments):
+    evidence_ids = sorted({
+        item['evidence_id']
+        for metric_items in assignments.values()
+        for item in metric_items
+    })
+    if not evidence_ids:
+        return {}
+    placeholders = ', '.join(['%s'] * len(evidence_ids))
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT e.id, e.source_id, e.confidence FROM evidence_records e '
+            f'WHERE e.id IN ({placeholders})',
+            tuple(evidence_ids),
+        )
+        records = {
+            row['id']: {
+                'source_id': row['source_id'],
+                'confidence': float(row['confidence']),
+                'review_decision': None,
+                'verification_status': None,
+                'verification_relevance': 0.0,
+            }
+            for row in cursor.fetchall()
+        }
+        if records:
+            found_ids = sorted(records)
+            found_placeholders = ', '.join(['%s'] * len(found_ids))
+            cursor.execute(
+                'SELECT evidence_id, decision FROM evidence_reviews '
+                f'WHERE evidence_id IN ({found_placeholders}) ORDER BY created_at DESC, id DESC',
+                tuple(found_ids),
+            )
+            for row in cursor.fetchall():
+                records[row['evidence_id']]['review_decision'] = (
+                    records[row['evidence_id']]['review_decision'] or row['decision']
+                )
+            cursor.execute(
+                'SELECT ve.evidence_id, ve.relevance_score FROM verification_evidence ve '
+                'JOIN claim_verifications cv ON cv.id=ve.verification_id '
+                f'WHERE ve.evidence_id IN ({found_placeholders}) '
+                'AND cv.verification_status=%s ORDER BY cv.created_at DESC, cv.id DESC',
+                tuple(found_ids) + ('verified',),
+            )
+            for row in cursor.fetchall():
+                record = records[row['evidence_id']]
+                record['verification_status'] = 'verified'
+                if record['verification_relevance'] == 0:
+                    record['verification_relevance'] = float(row['relevance_score'])
+        cursor.close()
+        connection.close()
+        return records
+    except mysql.connector.Error:
+        return _demo_evaluation_records(set(evidence_ids))
+
+
+def _source_from_mysql_row(row):
+    return {
+        'id': row['id'],
+        'title': row['title'],
+        'authors': _decode_json(row['authors']) or [],
+        'year': row['year'],
+        'doi': row['doi'],
+        'url': row['url'],
+        'abstract': row['abstract'],
+        'source_provider': row['source_provider'],
+    }
+
+
+def _mysql_get_or_create_source(cursor, candidate):
+    source = candidate['source']
+    if candidate.get('source_id') is not None:
+        return source['id'], source
+    doi = _normalized_doi(source.get('doi'))
+    if doi:
+        cursor.execute(
+            'SELECT id, title, authors, year, doi, url, abstract, source_provider '
+            'FROM evidence_sources WHERE LOWER(doi) IN (%s, %s, %s) LIMIT 1',
+            (doi, f'https://doi.org/{doi}', f'http://doi.org/{doi}'),
+        )
+    elif source.get('url'):
+        cursor.execute(
+            'SELECT id, title, authors, year, doi, url, abstract, source_provider '
+            'FROM evidence_sources WHERE url=%s LIMIT 1',
+            (source['url'],),
+        )
+    else:
+        cursor.execute(
+            'SELECT id, title, authors, year, doi, url, abstract, source_provider '
+            'FROM evidence_sources WHERE LOWER(title)=LOWER(%s) AND source_provider=%s '
+            'AND doi IS NULL AND url IS NULL LIMIT 1',
+            (source['title'], source['source_provider']),
+        )
+    existing = cursor.fetchone()
+    if existing is not None:
+        existing_source = _source_from_mysql_row(existing)
+        return existing_source['id'], existing_source
+    cursor.execute(
+        'INSERT INTO evidence_sources(title, authors, year, doi, url, abstract, source_provider) '
+        'VALUES(%s, %s, %s, %s, %s, %s, %s)',
+        (source['title'], json.dumps(source.get('authors') or []), source.get('year'),
+         source.get('doi'), source.get('url'), source.get('abstract'), source['source_provider']),
+    )
+    source_id = cursor.lastrowid
+    return source_id, {**source, 'id': source_id}
+
+
+def _mysql_get_or_create_evidence(cursor, candidate, source_id, source):
+    existing_id = candidate.get('_existing_evidence_id')
+    if existing_id is not None:
+        return existing_id
+    cursor.execute(
+        'SELECT id, quoted_text FROM evidence_records WHERE source_id=%s ORDER BY id DESC LIMIT 300',
+        (source_id,),
+    )
+    normalized_quote = _normalized_quote(candidate['quoted_text'])
+    for row in cursor.fetchall():
+        if _normalized_quote(row['quoted_text']) == normalized_quote:
+            return row['id']
+    cursor.execute(
+        'INSERT INTO evidence_records(source_id, quoted_text, page_or_section, claim_type, confidence) '
+        'VALUES(%s, %s, %s, %s, %s)',
+        (source_id, candidate['quoted_text'], candidate['page_or_section'],
+         candidate.get('claim_type', 'claim_support'), candidate['relevance_score']),
+    )
+    return cursor.lastrowid
+
+
+def _write_mysql_verification(connection, cursor, claim_text, category, result, selected, duplicates):
+    created_at = datetime.now(timezone.utc).isoformat()
+    cursor.execute(
+        'INSERT INTO claim_verifications(claim_text, category, verification_status, confidence, rationale, '
+        'methodology, duplicate_citations_removed) VALUES(%s, %s, %s, %s, %s, %s, %s)',
+        (claim_text, category, result['status'], result['confidence'], result['rationale'],
+         json.dumps(result['methodology']), json.dumps(duplicates)),
+    )
+    verification_id = cursor.lastrowid
+    response_evidence = []
+    for candidate in selected:
+        source_id, source = _mysql_get_or_create_source(cursor, candidate)
+        evidence_id = _mysql_get_or_create_evidence(cursor, candidate, source_id, source)
+        cursor.execute(
+            'INSERT INTO verification_evidence(verification_id, evidence_id, relevance_score, matched_terms) '
+            'VALUES(%s, %s, %s, %s)',
+            (verification_id, evidence_id, candidate['relevance_score'], json.dumps(candidate['matched_terms'])),
+        )
+        response_evidence.append({
+            'id': evidence_id,
+            'source_id': source_id,
+            'quoted_text': candidate['quoted_text'],
+            'page_or_section': candidate['page_or_section'],
+            'claim_type': candidate.get('claim_type', 'claim_support'),
+            'confidence': candidate['relevance_score'],
+            'relevance_score': candidate['relevance_score'],
+            'matched_terms': candidate['matched_terms'],
+            'source': source,
+        })
+    connection.commit()
+    return {
+        'id': verification_id,
+        'claim_text': claim_text,
+        'category': category,
+        'status': result['status'],
+        'confidence': result['confidence'],
+        'rationale': result['rationale'],
+        'methodology': result['methodology'],
+        'evidence': response_evidence,
+        'duplicate_citations_removed': duplicates,
+        'created_at': created_at,
+    }
+
+
+def _demo_get_or_create_source(source):
+    identity = citation_identity(source)
+    for existing in _demo_sources.values():
+        if citation_identity(existing) == identity:
+            return existing['id'], existing
+    source_record = dict(source)
+    source_record['id'] = _next_demo_id('source')
+    _demo_sources[source_record['id']] = source_record
+    return source_record['id'], source_record
+
+
+def _write_demo_verification(claim_text, category, result, selected, duplicates):
+    response_evidence = []
+    for candidate in selected:
+        source_id, source = _demo_get_or_create_source(candidate['source'])
+        evidence_id = candidate.get('_existing_evidence_id')
+        matching_evidence = None
+        if evidence_id is not None:
+            matching_evidence = next(
+                (item for item in _demo_evidence if item['id'] == evidence_id),
+                None,
+            )
+        if matching_evidence is None:
+            normalized_quote = _normalized_quote(candidate['quoted_text'])
+            matching_evidence = next(
+                (
+                    item for item in _demo_evidence
+                    if item['source_id'] == source_id and
+                    _normalized_quote(item['quoted_text']) == normalized_quote
+                ),
+                None,
+            )
+        if matching_evidence is None:
+            evidence_id = _next_demo_id('evidence')
+            matching_evidence = {
+                'id': evidence_id,
+                'source_id': source_id,
+                'quoted_text': candidate['quoted_text'],
+                'page_or_section': candidate['page_or_section'],
+                'claim_type': candidate.get('claim_type', 'claim_support'),
+                'confidence': candidate['relevance_score'],
+                'source': source,
+                'created_at': datetime.now(timezone.utc).isoformat(),
+            }
+            _demo_evidence.append(matching_evidence)
+        response_evidence.append({
+            'id': matching_evidence['id'],
+            'source_id': source_id,
+            'quoted_text': candidate['quoted_text'],
+            'page_or_section': candidate['page_or_section'],
+            'claim_type': matching_evidence['claim_type'],
+            'confidence': candidate['relevance_score'],
+            'relevance_score': candidate['relevance_score'],
+            'matched_terms': candidate['matched_terms'],
+            'source': source,
+        })
+    verification = {
+        'id': _next_demo_id('verification'),
+        'claim_text': claim_text,
+        'category': category,
+        'status': result['status'],
+        'confidence': result['confidence'],
+        'rationale': result['rationale'],
+        'methodology': result['methodology'],
+        'evidence': response_evidence,
+        'duplicate_citations_removed': duplicates,
+        'created_at': datetime.now(timezone.utc).isoformat(),
+    }
+    _demo_verifications.append(verification)
+    return verification
 
 
 def _set_document_failed(document, message):
@@ -504,15 +919,9 @@ def create_evidence():
         cursor = conn.cursor(dictionary=True)
         source_id = payload['source_id']
         if payload['source'] is not None:
-            source = payload['source']
-            cursor.execute(
-                'INSERT INTO evidence_sources(title, authors, year, doi, url, abstract, source_provider) '
-                'VALUES(%s, %s, %s, %s, %s, %s, %s)',
-                (source['title'], json.dumps(source['authors']), source['year'], source['doi'],
-                 source['url'], source['abstract'], source['source_provider']),
+            source_id, source = _mysql_get_or_create_source(
+                cursor, {'source': payload['source']}
             )
-            source_id = cursor.lastrowid
-            source['id'] = source_id
         else:
             cursor.execute(
                 'SELECT id, title, authors, year, doi, url, abstract, source_provider '
@@ -525,6 +934,30 @@ def create_evidence():
                 conn.close()
                 return _error('not_found', 'Source not found', 404)
             source['authors'] = _decode_json(source['authors'])
+        cursor.execute(
+            'SELECT id, quoted_text, page_or_section, claim_type, confidence, created_at '
+            'FROM evidence_records WHERE source_id=%s ORDER BY id DESC LIMIT 300',
+            (source_id,),
+        )
+        for existing in cursor.fetchall():
+            if _normalized_quote(existing['quoted_text']) == _normalized_quote(payload['quoted_text']):
+                conn.rollback()
+                cursor.close()
+                conn.close()
+                return jsonify({
+                    'data': {
+                        'id': existing['id'],
+                        'source_id': source_id,
+                        'quoted_text': existing['quoted_text'],
+                        'page_or_section': existing['page_or_section'],
+                        'claim_type': existing['claim_type'],
+                        'confidence': float(existing['confidence']),
+                        'source': source,
+                        'created_at': _iso_timestamp(existing['created_at']),
+                    },
+                    'mode': 'mysql',
+                    'duplicate_citation': True,
+                }), 200
         cursor.execute(
             'INSERT INTO evidence_records(source_id, quoted_text, page_or_section, claim_type, confidence) '
             'VALUES(%s, %s, %s, %s, %s)',
@@ -544,18 +977,30 @@ def create_evidence():
             'source': source,
             'created_at': created_at,
         }
-        return jsonify({'data': evidence, 'mode': 'mysql'}), 201
+        return jsonify({'data': evidence, 'mode': 'mysql', 'duplicate_citation': False}), 201
     except mysql.connector.Error:
         if payload['source'] is not None:
-            source = dict(payload['source'])
-            source['id'] = _next_demo_id('source')
-            _demo_sources[source['id']] = source
-            source_id = source['id']
+            source_id, source = _demo_get_or_create_source(payload['source'])
         else:
             source = _demo_sources.get(payload['source_id'])
             if source is None:
                 return _error('not_found', 'Source not found', 404)
             source_id = payload['source_id']
+        normalized_quote = _normalized_quote(payload['quoted_text'])
+        existing = next(
+            (
+                item for item in _demo_evidence
+                if item['source_id'] == source_id and
+                _normalized_quote(item['quoted_text']) == normalized_quote
+            ),
+            None,
+        )
+        if existing is not None:
+            return jsonify({
+                'data': existing,
+                'mode': 'demo',
+                'duplicate_citation': True,
+            }), 200
         evidence = {
             'id': _next_demo_id('evidence'),
             'source_id': source_id,
@@ -567,7 +1012,201 @@ def create_evidence():
             'created_at': created_at,
         }
         _demo_evidence.append(evidence)
-        return jsonify({'data': evidence, 'mode': 'demo'}), 201
+        return jsonify({'data': evidence, 'mode': 'demo', 'duplicate_citation': False}), 201
+
+
+@app.post('/api/claims/verify')
+def verify_claim():
+    """Accepts {claim_text, category?, maximum_evidence?}; returns status, rationale, methodology and cited passages."""
+    body = request.get_json(silent=True)
+    if not _is_object(body):
+        return _error('validation_error', 'Request body must be a JSON object', 400)
+    claim_text, error = _required_text(body, 'claim_text', 5000)
+    if error:
+        return _error('validation_error', error, 400)
+    category = body.get('category', 'research_claim')
+    if not isinstance(category, str) or not category.strip() or len(category) > 120:
+        return _error('validation_error', 'category must be a non-empty string of 120 characters or fewer', 400)
+    maximum = body.get('maximum_evidence', CLAIM_VERIFICATION_METHODOLOGY['maximum_evidence'])
+    if type(maximum) is not int or not 1 <= maximum <= 10:
+        return _error('validation_error', 'maximum_evidence must be an integer from 1 to 10', 400)
+    category = category.strip()
+    connection = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        passages = _mysql_verification_passages(cursor, claim_text)
+        selected, duplicates = select_evidence(claim_text, passages, maximum)
+        result = verification_result(claim_text, selected)
+        verification = _write_mysql_verification(
+            connection, cursor, claim_text, category, result, selected, duplicates
+        )
+        cursor.close()
+        connection.close()
+        return jsonify({'data': verification, 'mode': 'mysql'}), 201
+    except mysql.connector.Error:
+        if connection is not None:
+            try:
+                connection.rollback()
+                connection.close()
+            except mysql.connector.Error:
+                pass
+        passages = _demo_verification_passages()
+        selected, duplicates = select_evidence(claim_text, passages, maximum)
+        result = verification_result(claim_text, selected)
+        verification = _write_demo_verification(
+            claim_text, category, result, selected, duplicates
+        )
+        return jsonify({'data': verification, 'mode': 'demo'}), 201
+
+
+@app.get('/api/claims/verifications/<int:verification_id>')
+def get_claim_verification(verification_id):
+    """Returns a stored verification and its location-bearing evidence passages."""
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT id, claim_text, category, verification_status, confidence, rationale, methodology, '
+            'duplicate_citations_removed, created_at FROM claim_verifications WHERE id=%s',
+            (verification_id,),
+        )
+        verification = cursor.fetchone()
+        if verification is None:
+            cursor.close()
+            connection.close()
+            return _error('not_found', 'Claim verification not found', 404)
+        cursor.execute(
+            'SELECT e.id, e.source_id, e.quoted_text, e.page_or_section, e.claim_type, e.confidence, '
+            've.relevance_score, ve.matched_terms, s.title, s.authors, s.year, s.doi, s.url, s.abstract, '
+            's.source_provider FROM verification_evidence ve '
+            'JOIN evidence_records e ON e.id=ve.evidence_id '
+            'JOIN evidence_sources s ON s.id=e.source_id '
+            'WHERE ve.verification_id=%s ORDER BY ve.relevance_score DESC, e.id',
+            (verification_id,),
+        )
+        evidence = []
+        for row in cursor.fetchall():
+            evidence.append({
+                'id': row['id'],
+                'source_id': row['source_id'],
+                'quoted_text': row['quoted_text'],
+                'page_or_section': row['page_or_section'],
+                'claim_type': row['claim_type'],
+                'confidence': float(row['confidence']),
+                'relevance_score': float(row['relevance_score']),
+                'matched_terms': _decode_json(row['matched_terms']) or [],
+                'source': {
+                    'id': row['source_id'],
+                    'title': row['title'],
+                    'authors': _decode_json(row['authors']) or [],
+                    'year': row['year'],
+                    'doi': row['doi'],
+                    'url': row['url'],
+                    'abstract': row['abstract'],
+                    'source_provider': row['source_provider'],
+                },
+            })
+        verification['status'] = verification.pop('verification_status')
+        verification['confidence'] = float(verification['confidence'])
+        verification['methodology'] = _decode_json(verification['methodology'])
+        verification['duplicate_citations_removed'] = _decode_json(
+            verification['duplicate_citations_removed']
+        ) or []
+        verification['created_at'] = _iso_timestamp(verification['created_at'])
+        verification['evidence'] = evidence
+        cursor.close()
+        connection.close()
+        return jsonify({'data': verification, 'mode': 'mysql'})
+    except mysql.connector.Error:
+        verification = next(
+            (item for item in _demo_verifications if item['id'] == verification_id),
+            None,
+        )
+        if verification is None:
+            return _error('not_found', 'Claim verification not found', 404)
+        return jsonify({'data': verification, 'mode': 'demo'})
+
+
+@app.post('/api/evidence/<int:evidence_id>/review')
+def review_evidence(evidence_id):
+    """Accepts {decision: "accept"|"reject", reason}; appends a review event."""
+    body = request.get_json(silent=True)
+    if not _is_object(body):
+        return _error('validation_error', 'Request body must be a JSON object', 400)
+    decision = body.get('decision')
+    if not isinstance(decision, str) or decision not in {'accept', 'reject'}:
+        return _error('validation_error', 'decision must be "accept" or "reject"', 400)
+    reason, error = _required_text(body, 'reason', 2000)
+    if error:
+        return _error('validation_error', error, 400)
+    stored_decision = 'accepted' if decision == 'accept' else 'rejected'
+    created_at = datetime.now(timezone.utc).isoformat()
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        cursor.execute('SELECT id FROM evidence_records WHERE id=%s', (evidence_id,))
+        if cursor.fetchone() is None:
+            cursor.close()
+            connection.close()
+            return _error('not_found', 'Evidence record not found', 404)
+        cursor.execute(
+            'INSERT INTO evidence_reviews(evidence_id, decision, reason) VALUES(%s, %s, %s)',
+            (evidence_id, stored_decision, reason),
+        )
+        review_id = cursor.lastrowid
+        connection.commit()
+        cursor.close()
+        connection.close()
+        review = {
+            'id': review_id,
+            'evidence_id': evidence_id,
+            'decision': stored_decision,
+            'reason': reason,
+            'created_at': created_at,
+        }
+        return jsonify({'data': review, 'mode': 'mysql'}), 201
+    except mysql.connector.Error:
+        if not any(item['id'] == evidence_id for item in _demo_evidence):
+            return _error('not_found', 'Evidence record not found', 404)
+        review = {
+            'id': _next_demo_id('review'),
+            'evidence_id': evidence_id,
+            'decision': stored_decision,
+            'reason': reason,
+            'created_at': created_at,
+        }
+        _demo_evidence_reviews.append(review)
+        return jsonify({'data': review, 'mode': 'demo'}), 201
+
+
+@app.get('/api/evidence/<int:evidence_id>/reviews')
+def get_evidence_reviews(evidence_id):
+    """Returns the append-only accept/reject review history for an evidence record."""
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute('SELECT id FROM evidence_records WHERE id=%s', (evidence_id,))
+        if cursor.fetchone() is None:
+            cursor.close()
+            connection.close()
+            return _error('not_found', 'Evidence record not found', 404)
+        cursor.execute(
+            'SELECT id, evidence_id, decision, reason, created_at FROM evidence_reviews '
+            'WHERE evidence_id=%s ORDER BY created_at, id',
+            (evidence_id,),
+        )
+        reviews = cursor.fetchall()
+        for review in reviews:
+            review['created_at'] = _iso_timestamp(review['created_at'])
+        cursor.close()
+        connection.close()
+        return jsonify({'data': reviews, 'mode': 'mysql'})
+    except mysql.connector.Error:
+        if not any(item['id'] == evidence_id for item in _demo_evidence):
+            return _error('not_found', 'Evidence record not found', 404)
+        reviews = [item for item in _demo_evidence_reviews if item['evidence_id'] == evidence_id]
+        return jsonify({'data': reviews, 'mode': 'demo'})
 
 
 @app.post('/api/documents/upload')
@@ -713,12 +1352,335 @@ def get_document_status(document_id):
         return jsonify({'data': _document_response(document), 'mode': 'demo'})
 
 
+def _validate_recommendation_evidence_ids(value):
+    if value is None:
+        return [], None
+    if (
+        not isinstance(value, list) or len(value) > 50 or
+        any(type(item) is not int or item < 1 for item in value)
+    ):
+        return None, 'recommendation_evidence_ids must be an array of at most 50 positive integer IDs'
+    if len(set(value)) != len(value):
+        return None, 'recommendation_evidence_ids must not contain duplicate IDs'
+    return value, None
+
+
+def _demo_recommendation_evidence(evidence_ids):
+    latest_reviews = {}
+    for review in reversed(_demo_evidence_reviews):
+        latest_reviews.setdefault(review['evidence_id'], review['decision'])
+    latest_verifications = {}
+    for verification in reversed(_demo_verifications):
+        for item in verification.get('evidence', []):
+            latest_verifications.setdefault(item['id'], {
+                'status': verification['status'],
+                'relevance': item.get('relevance_score', item.get('confidence', 0)),
+            })
+    records = []
+    for evidence in _demo_evidence:
+        if evidence['id'] not in evidence_ids:
+            continue
+        source = evidence.get('source') or _demo_sources.get(evidence['source_id']) or {}
+        verification = latest_verifications.get(evidence['id'], {})
+        records.append({
+            'id': evidence['id'],
+            'source_id': evidence['source_id'],
+            'quoted_text': evidence['quoted_text'],
+            'claim_type': evidence['claim_type'],
+            'confidence': evidence.get('confidence', 0),
+            'source': source,
+            'review_decision': latest_reviews.get(evidence['id']),
+            'verification_status': verification.get('status'),
+            'verification_relevance': verification.get('relevance', 0),
+        })
+    return records
+
+
+def _load_recommendation_evidence(evidence_ids):
+    if not evidence_ids:
+        return []
+    placeholders = ', '.join(['%s'] * len(evidence_ids))
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT e.id, e.source_id, e.quoted_text, e.claim_type, e.confidence, '
+            's.title, s.authors, s.year, s.doi, s.url, s.source_provider '
+            'FROM evidence_records e JOIN evidence_sources s ON s.id=e.source_id '
+            f'WHERE e.id IN ({placeholders})',
+            tuple(evidence_ids),
+        )
+        records = {
+            row['id']: {
+                'id': row['id'],
+                'source_id': row['source_id'],
+                'quoted_text': row['quoted_text'],
+                'claim_type': row['claim_type'],
+                'confidence': float(row['confidence']),
+                'source': {
+                    'id': row['source_id'],
+                    'title': row['title'],
+                    'authors': _decode_json(row['authors']) or [],
+                    'year': row['year'],
+                    'doi': row['doi'],
+                    'url': row['url'],
+                    'source_provider': row['source_provider'],
+                },
+                'review_decision': None,
+                'verification_status': None,
+                'verification_relevance': 0.0,
+            }
+            for row in cursor.fetchall()
+        }
+        found_ids = sorted(records)
+        if found_ids:
+            found_placeholders = ', '.join(['%s'] * len(found_ids))
+            cursor.execute(
+                'SELECT evidence_id, decision FROM evidence_reviews '
+                f'WHERE evidence_id IN ({found_placeholders}) ORDER BY created_at DESC, id DESC',
+                tuple(found_ids),
+            )
+            for row in cursor.fetchall():
+                records[row['evidence_id']]['review_decision'] = (
+                    records[row['evidence_id']]['review_decision'] or row['decision']
+                )
+            cursor.execute(
+                'SELECT ve.evidence_id, ve.relevance_score, cv.verification_status '
+                'FROM verification_evidence ve JOIN claim_verifications cv '
+                'ON cv.id=ve.verification_id '
+                f'WHERE ve.evidence_id IN ({found_placeholders}) '
+                'ORDER BY cv.created_at DESC, cv.id DESC, ve.id DESC',
+                tuple(found_ids),
+            )
+            for row in cursor.fetchall():
+                record = records[row['evidence_id']]
+                if record['verification_status'] is None:
+                    record['verification_status'] = row['verification_status']
+                    record['verification_relevance'] = float(row['relevance_score'])
+        cursor.close()
+        connection.close()
+        return [records[evidence_id] for evidence_id in evidence_ids if evidence_id in records]
+    except mysql.connector.Error:
+        return _demo_recommendation_evidence(set(evidence_ids))
+
+
+def _recommendation_fingerprint(recommendation):
+    sources = sorted(
+        json.dumps(citation_identity(source), sort_keys=True)
+        for source in recommendation.get('source_papers', [])
+    )
+    identity = {
+        'feature': ' '.join(recommendation['feature'].casefold().split()),
+        'problem': ' '.join(recommendation['problem'].casefold().split()),
+        'sources': sources,
+        'evidence_ids': sorted(recommendation.get('supporting_evidence_ids', [])),
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode('utf-8')).hexdigest()
+
+
+def _persist_recommendations(recommendations, project_id, project_title):
+    if not recommendations:
+        return 'none'
+    connection = None
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        for recommendation in recommendations:
+            fingerprint = _recommendation_fingerprint(recommendation)
+            cursor.execute(
+                'SELECT id FROM project_recommendations '
+                'WHERE project_id <=> %s AND recommendation_fingerprint=%s LIMIT 1',
+                (project_id, fingerprint),
+            )
+            existing = cursor.fetchone()
+            if existing is not None:
+                recommendation['id'] = existing[0]
+                recommendation['project_id'] = project_id
+                continue
+            cursor.execute(
+                'INSERT INTO project_recommendations('
+                'project_id, recommendation_fingerprint, feature, explanation, problem, difficulty, '
+                'resources, source_papers, supporting_evidence_ids, evidence_status, confidence, '
+                'confidence_methodology, rationale'
+                ') VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)',
+                (
+                    project_id,
+                    fingerprint,
+                    recommendation['feature'],
+                    recommendation['explanation'],
+                    recommendation['problem'],
+                    recommendation['difficulty'],
+                    json.dumps(recommendation['resources']),
+                    json.dumps(recommendation['source_papers']),
+                    json.dumps(recommendation['supporting_evidence_ids']),
+                    recommendation['evidence_status'],
+                    recommendation['confidence'],
+                    recommendation['confidence_methodology'],
+                    recommendation['rationale'],
+                ),
+            )
+            recommendation['id'] = cursor.lastrowid
+            recommendation['project_id'] = project_id
+        connection.commit()
+        cursor.close()
+        connection.close()
+        return 'mysql'
+    except mysql.connector.Error:
+        if connection is not None:
+            connection.close()
+        project_key = str(project_id) if project_id is not None else (project_title or '').casefold().strip()
+        for recommendation in recommendations:
+            fingerprint = _recommendation_fingerprint(recommendation)
+            key = (project_key, fingerprint)
+            if key not in _demo_recommendations:
+                _demo_ids['recommendation'] += 1
+                stored = dict(recommendation)
+                stored.update({
+                    'id': f'demo-rec-{_demo_ids["recommendation"]}',
+                    'project_id': project_id,
+                    'created_at': datetime.now(timezone.utc).isoformat(),
+                })
+                _demo_recommendations[key] = stored
+            recommendation['id'] = _demo_recommendations[key]['id']
+            recommendation['project_id'] = project_id
+        return 'demo'
+
+
+def _recommendation_record(recommendation_id):
+    if recommendation_id.startswith('demo-rec-'):
+        return next(
+            (item for item in _demo_recommendations.values() if item['id'] == recommendation_id),
+            None,
+        )
+    if not recommendation_id.isdigit() or int(recommendation_id) < 1:
+        return None
+    return int(recommendation_id)
+
+
+@app.post('/api/recommendations/<recommendation_id>/decision')
+def decide_recommendation(recommendation_id):
+    """Accepts {decision, reason}; returns {data: {id, recommendation_id, decision, reason, created_at}, mode}."""
+    body = request.get_json(silent=True)
+    if not _is_object(body):
+        return _error('validation_error', 'Request body must be a JSON object', 400)
+    decision = body.get('decision')
+    if not isinstance(decision, str) or decision not in {'accept', 'reject'}:
+        return _error('validation_error', 'decision must be "accept" or "reject"', 400)
+    reason, error = _required_text(body, 'reason', 2000)
+    if error:
+        return _error('validation_error', error, 400)
+    recommendation = _recommendation_record(recommendation_id)
+    if recommendation is None:
+        return _error('not_found', 'Recommendation not found', 404)
+    stored_decision = 'accepted' if decision == 'accept' else 'rejected'
+    created_at = datetime.now(timezone.utc).isoformat()
+    if isinstance(recommendation, dict):
+        decision_record = {
+            'id': _next_demo_id('recommendation_decision'),
+            'recommendation_id': recommendation_id,
+            'decision': stored_decision,
+            'reason': reason,
+            'created_at': created_at,
+        }
+        _demo_recommendation_decisions.append(decision_record)
+        return jsonify({'data': decision_record, 'mode': 'demo'}), 201
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        cursor.execute('SELECT id FROM project_recommendations WHERE id=%s', (recommendation,))
+        if cursor.fetchone() is None:
+            cursor.close()
+            connection.close()
+            return _error('not_found', 'Recommendation not found', 404)
+        cursor.execute(
+            'INSERT INTO recommendation_decisions(recommendation_id, decision, reason) '
+            'VALUES(%s, %s, %s)',
+            (recommendation, stored_decision, reason),
+        )
+        decision_record = {
+            'id': cursor.lastrowid,
+            'recommendation_id': recommendation,
+            'decision': stored_decision,
+            'reason': reason,
+            'created_at': created_at,
+        }
+        connection.commit()
+        cursor.close()
+        connection.close()
+        return jsonify({'data': decision_record, 'mode': 'mysql'}), 201
+    except mysql.connector.Error:
+        return _error('not_found', 'Recommendation not found', 404)
+
+
+@app.get('/api/recommendations/<recommendation_id>/decisions')
+def get_recommendation_decisions(recommendation_id):
+    """Returns {data: [{id, recommendation_id, decision, reason, created_at}], mode}."""
+    recommendation = _recommendation_record(recommendation_id)
+    if recommendation is None:
+        return _error('not_found', 'Recommendation not found', 404)
+    if isinstance(recommendation, dict):
+        decisions = [
+            item for item in _demo_recommendation_decisions
+            if item['recommendation_id'] == recommendation_id
+        ]
+        return jsonify({'data': decisions, 'mode': 'demo'})
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute('SELECT id FROM project_recommendations WHERE id=%s', (recommendation,))
+        if cursor.fetchone() is None:
+            cursor.close()
+            connection.close()
+            return _error('not_found', 'Recommendation not found', 404)
+        cursor.execute(
+            'SELECT id, recommendation_id, decision, reason, created_at '
+            'FROM recommendation_decisions WHERE recommendation_id=%s ORDER BY created_at, id',
+            (recommendation,),
+        )
+        decisions = cursor.fetchall()
+        for item in decisions:
+            item['created_at'] = _iso_timestamp(item['created_at'])
+        cursor.close()
+        connection.close()
+        return jsonify({'data': decisions, 'mode': 'mysql'})
+    except mysql.connector.Error:
+        return _error('not_found', 'Recommendation not found', 404)
+
+
 @app.post('/api/project/analyze')
 def project_analyze():
-    d = request.get_json(silent=True) or {}
-    if not d.get('title', '').strip() or not d.get('description', '').strip():
-        return jsonify({'error': 'Title and description are required'}), 400
+    """Accepts optional evidence IDs; recommendations retain feature/why/problem/difficulty and add
+    resources, source_papers, supporting_evidence_ids, evidence_status, confidence methodology and rationale.
+    States are inferred, partially_verified or evidence_supported; persistence mode is reported.
+    """
+    d = request.get_json(silent=True)
+    if not _is_object(d):
+        return _error('validation_error', 'Request body must be a JSON object', 400)
+    title, error = _required_text(d, 'title', 500)
+    if error:
+        return _error('validation_error', error, 400)
+    description, error = _required_text(d, 'description')
+    if error:
+        return _error('validation_error', error, 400)
+    d = {**d, 'title': title, 'description': description}
+    metric_evidence, error = validate_evaluation_evidence(d.get('evaluation_evidence'))
+    if error:
+        return _error('validation_error', error, 400)
+    recommendation_evidence_ids, error = _validate_recommendation_evidence_ids(
+        d.get('recommendation_evidence_ids')
+    )
+    if error:
+        return _error('validation_error', error, 400)
+    evidence_records = _load_evaluation_records(metric_evidence)
+    recommendation_evidence = _load_recommendation_evidence(recommendation_evidence_ids)
     result = analyze(d)
+    result['innovations'] = generate_recommendations(
+        result.get('limitations', []),
+        result.get('research_gaps', []),
+        recommendation_evidence,
+    )
+    result['recommendations'] = result['innovations']
+    result.update(calculate_evaluation(metric_evidence, evidence_records))
     result['project'] = {k: d.get(k) for k in ['title', 'description', 'domain', 'technologies', 'project_level']}
     try:
         conn = db()
@@ -733,6 +1695,11 @@ def project_analyze():
         conn.close()
     except Exception:
         result['persistence'] = 'Database unavailable; analysis returned without saving.'
+    result['recommendation_persistence'] = _persist_recommendations(
+        result['innovations'],
+        result.get('project_id'),
+        title,
+    )
     return jsonify(result)
 @app.get('/api/research/search')
 def search():

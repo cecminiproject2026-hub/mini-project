@@ -7,6 +7,11 @@ import {
 export default function ReportTab({ data, form }) {
   const [copied, setCopied] = useState(false);
   const score = data?.evaluation || {};
+  const scoreConfidence = data?.score_confidence || {};
+  const scoreExplanations = data?.score_explanation || data?.evaluation_explanations || {};
+  const supportingEvidence = data?.supporting_evidence || {};
+  const missingEvidence = data?.missing_evidence || {};
+  const methodology = data?.methodology || {};
   const gaps = data?.research_gaps || [];
   const innovations = data?.innovations || [];
   const papers = data?.papers || [];
@@ -49,7 +54,11 @@ ${gaps.map((g, i) => `${i + 1}. **${g.title}**: ${g.description}`).join('\n')}
 ${innovations.map((inv, i) => `${i + 1}. **${inv.feature}** (${inv.difficulty}): ${inv.why} (Solves: ${inv.problem})`).join('\n')}
 
 ## Evaluation Scores
-${Object.entries(score).map(([k, v]) => `- **${k.replace('_', ' ')}**: ${v}/100`).join('\n')}
+${Object.entries(score).map(([k, v]) => `- **${k.replace('_', ' ')}**: ${Number.isFinite(v) ? `${v}/100` : 'Not scored (insufficient evidence)'}${Number.isFinite(scoreConfidence[k]) ? ` · confidence ${Math.round(scoreConfidence[k] * 100)}%` : ''}\n  ${scoreExplanations[k] || ''}\n  Supporting evidence IDs: ${(supportingEvidence[k]?.supports || []).join(', ') || 'none'}; limiting evidence IDs: ${(supportingEvidence[k]?.limits || []).join(', ') || 'none'}\n  Missing evidence: ${(missingEvidence[k] || []).join('; ') || 'none'}`).join('\n')}
+
+## Evaluation Methodology
+${methodology.warning || 'Scores are heuristic estimates and are omitted when evidence is insufficient.'}
+${methodology.formula ? `\nFormula: ${methodology.formula}` : ''}
 
 ## Primary Research Sources
 ${papers.map((p, i) => `${i + 1}. *${p.title}* (${p.year || 'n.d.'}) - Similarity: ${p.similarity_score || p.score}%\n   ${p.url || 'No URL'}`).join('\n')}
@@ -227,8 +236,19 @@ ${papers.map((p, i) => `${i + 1}. *${p.title}* (${p.year || 'n.d.'}) - Similarit
                   {k.replace('_', ' ')}
                 </span>
                 <span className="text-xl font-extrabold text-indigo-600 dark:text-indigo-400 mt-1 block">
-                  {v}/100
+                  {Number.isFinite(v) ? `${v}/100` : 'N/A'}
                 </span>
+                <span className="text-[10px] text-slate-400 block mt-1">
+                  Confidence: {Number.isFinite(scoreConfidence[k]) ? `${Math.round(scoreConfidence[k] * 100)}%` : 'N/A'}
+                </span>
+                <span className="text-[10px] text-slate-400 block mt-1">
+                  Evidence IDs: {[...(supportingEvidence[k]?.supports || []), ...(supportingEvidence[k]?.limits || [])].join(', ') || 'none'}
+                </span>
+                {missingEvidence[k]?.length > 0 && (
+                  <span className="text-[10px] text-amber-700 dark:text-amber-300 block mt-1">
+                    Evidence needed
+                  </span>
+                )}
               </div>
             ))}
           </div>

@@ -21,10 +21,12 @@ export default function OverviewTab({ data, form, theme, setTab }) {
   }));
 
   // Format radar chart data
-  const radarData = Object.entries(score).map(([subject, val]) => ({
-    subject: subject.replace('_', ' ').toUpperCase(),
-    score: val
-  }));
+  const radarData = Object.entries(score)
+    .filter(([, value]) => Number.isFinite(value))
+    .map(([subject, val]) => ({
+      subject: subject.replace('_', ' ').toUpperCase(),
+      score: val
+    }));
 
   const isDark = theme === 'dark';
   const textColor = isDark ? '#94a3b8' : '#64748b';
@@ -95,19 +97,21 @@ export default function OverviewTab({ data, form, theme, setTab }) {
 
         <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-xs transition-all hover:border-amber-300 dark:hover:border-amber-700">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">Avg Innovation Score</span>
+            <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">Innovation Evidence Score</span>
             <div className="p-2 rounded-xl bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400">
               <Sparkles className="w-4 h-4" />
             </div>
           </div>
           <div className="mt-3 flex items-baseline gap-2">
             <span className="text-3xl font-extrabold text-amber-600 dark:text-amber-400">
-              {score.innovation || 60}
-              <span className="text-base font-normal text-slate-400">/100</span>
+              {Number.isFinite(score.innovation) ? score.innovation : 'N/A'}
+              {Number.isFinite(score.innovation) && (
+                <span className="text-base font-normal text-slate-400">/100</span>
+              )}
             </span>
           </div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-2">
-            Heuristic feasibility index
+            Evidence-balance estimate
           </p>
         </div>
 
@@ -203,24 +207,30 @@ export default function OverviewTab({ data, form, theme, setTab }) {
           </p>
 
           <div className="h-64 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <RadarChart data={radarData} outerRadius="75%">
-                <PolarGrid stroke={gridColor} />
-                <PolarAngleAxis 
-                  dataKey="subject" 
-                  stroke={textColor} 
-                  fontSize={10} 
-                  fontWeight={600}
-                />
-                <Radar 
-                  name="Score" 
-                  dataKey="score" 
-                  stroke="#6366f1" 
-                  fill="#6366f1" 
-                  fillOpacity={isDark ? 0.4 : 0.3} 
-                />
-              </RadarChart>
-            </ResponsiveContainer>
+            {radarData.length ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <RadarChart data={radarData} outerRadius="75%">
+                  <PolarGrid stroke={gridColor} />
+                  <PolarAngleAxis
+                    dataKey="subject"
+                    stroke={textColor}
+                    fontSize={10}
+                    fontWeight={600}
+                  />
+                  <Radar
+                    name="Evidence-balance score"
+                    dataKey="score"
+                    stroke="#6366f1"
+                    fill="#6366f1"
+                    fillOpacity={isDark ? 0.4 : 0.3}
+                  />
+                </RadarChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="h-full flex items-center justify-center text-center text-xs text-slate-400 px-6">
+                No evaluation scores yet. Add accepted, verified supporting and limiting evidence for each metric.
+              </div>
+            )}
           </div>
 
           <div className="mt-2 flex justify-between items-center text-[11px] text-slate-400 pt-2 border-t border-slate-100 dark:border-slate-800">

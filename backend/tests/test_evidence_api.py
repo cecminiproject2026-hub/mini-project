@@ -79,6 +79,31 @@ class EvidenceApiTests(unittest.TestCase):
         self.assertEqual(response.get_json()['error']['code'], 'validation_error')
         self.assertIn('message', response.get_json()['error'])
 
+    def test_duplicate_citations_return_the_existing_evidence_record(self):
+        body = {
+            'source': {
+                'title': 'Example paper',
+                'authors': ['A. Author'],
+                'year': 2024,
+                'doi': '10.1234/example',
+                'url': 'https://example.test/paper',
+                'abstract': 'An abstract',
+                'source_provider': 'Example provider',
+            },
+            'quoted_text': 'The exact supporting quotation.',
+            'page_or_section': 'page 4',
+            'claim_type': 'result',
+            'confidence': 0.9,
+        }
+
+        first = self.client.post('/api/evidence', json=body)
+        duplicate = self.client.post('/api/evidence', json=body)
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(duplicate.status_code, 200)
+        self.assertTrue(duplicate.get_json()['duplicate_citation'])
+        self.assertEqual(duplicate.get_json()['data']['id'], first.get_json()['data']['id'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -383,7 +383,11 @@ function App() {
                 {tab === 'Evaluation' && (
                   <EvaluationTab 
                     score={data.evaluation} 
-                    explanations={data.evaluation_explanations} 
+                    explanations={data.score_explanation || data.evaluation_explanations}
+                    scoreConfidence={data.score_confidence}
+                    supportingEvidence={data.supporting_evidence}
+                    missingEvidence={data.missing_evidence}
+                    methodology={data.methodology}
                   />
                 )}
 

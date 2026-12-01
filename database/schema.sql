@@ -23,6 +23,36 @@ CREATE TABLE IF NOT EXISTS evaluations (
  recommendations JSON, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS project_recommendations (
+ id BIGINT AUTO_INCREMENT PRIMARY KEY,
+ project_id BIGINT NULL,
+ recommendation_fingerprint CHAR(64) NOT NULL,
+ feature VARCHAR(500) NOT NULL,
+ explanation TEXT NOT NULL,
+ problem TEXT NOT NULL,
+ difficulty VARCHAR(40) NOT NULL,
+ resources JSON NOT NULL,
+ source_papers JSON NOT NULL,
+ supporting_evidence_ids JSON NOT NULL,
+ evidence_status ENUM('inferred', 'partially_verified', 'evidence_supported') NOT NULL,
+ confidence DECIMAL(5,4) NOT NULL,
+ confidence_methodology TEXT NOT NULL,
+ rationale TEXT NOT NULL,
+ created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ UNIQUE KEY unique_project_recommendation (project_id, recommendation_fingerprint),
+ INDEX idx_project_recommendations_created (project_id, created_at),
+ FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE SET NULL,
+ CHECK (confidence >= 0 AND confidence <= 1)
+);
+CREATE TABLE IF NOT EXISTS recommendation_decisions (
+ id BIGINT AUTO_INCREMENT PRIMARY KEY,
+ recommendation_id BIGINT NOT NULL,
+ decision ENUM('accepted', 'rejected') NOT NULL,
+ reason TEXT NOT NULL,
+ created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ INDEX idx_recommendation_decisions_history (recommendation_id, created_at),
+ FOREIGN KEY(recommendation_id) REFERENCES project_recommendations(id) ON DELETE CASCADE
+);
 
 CREATE TABLE IF NOT EXISTS project_snapshots (
  id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -57,6 +87,40 @@ CREATE TABLE IF NOT EXISTS evidence_records (
  INDEX idx_evidence_records_source_created (source_id, created_at),
  FOREIGN KEY(source_id) REFERENCES evidence_sources(id) ON DELETE CASCADE,
  CHECK (confidence >= 0 AND confidence <= 1)
+);
+CREATE TABLE IF NOT EXISTS claim_verifications (
+ id BIGINT AUTO_INCREMENT PRIMARY KEY,
+ claim_text TEXT NOT NULL,
+ category VARCHAR(120) NOT NULL,
+ verification_status ENUM('verified', 'partially_supported', 'unsupported') NOT NULL,
+ confidence DECIMAL(5,4) NOT NULL,
+ rationale TEXT NOT NULL,
+ methodology JSON NOT NULL,
+ duplicate_citations_removed JSON NOT NULL,
+ created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ INDEX idx_claim_verifications_created (created_at),
+ CHECK (confidence >= 0 AND confidence <= 1)
+);
+CREATE TABLE IF NOT EXISTS verification_evidence (
+ id BIGINT AUTO_INCREMENT PRIMARY KEY,
+ verification_id BIGINT NOT NULL,
+ evidence_id BIGINT NOT NULL,
+ relevance_score DECIMAL(5,4) NOT NULL,
+ matched_terms JSON NOT NULL,
+ created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ UNIQUE KEY unique_verification_evidence (verification_id, evidence_id),
+ FOREIGN KEY(verification_id) REFERENCES claim_verifications(id) ON DELETE CASCADE,
+ FOREIGN KEY(evidence_id) REFERENCES evidence_records(id) ON DELETE CASCADE,
+ CHECK (relevance_score >= 0 AND relevance_score <= 1)
+);
+CREATE TABLE IF NOT EXISTS evidence_reviews (
+ id BIGINT AUTO_INCREMENT PRIMARY KEY,
+ evidence_id BIGINT NOT NULL,
+ decision ENUM('accepted', 'rejected') NOT NULL,
+ reason TEXT NOT NULL,
+ created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ INDEX idx_evidence_reviews_history (evidence_id, created_at),
+ FOREIGN KEY(evidence_id) REFERENCES evidence_records(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS analysis_claims (
  id BIGINT AUTO_INCREMENT PRIMARY KEY,

@@ -1,3 +1,30 @@
+const evaluationMetrics = [
+  'novelty',
+  'innovation',
+  'feasibility',
+  'research_potential',
+  'impact'
+];
+
+const unavailableEvaluation = () => {
+  const explanation = 'Not scored: accepted, verified supporting and limiting evidence is unavailable.';
+  const mapMetrics = (value) => Object.fromEntries(evaluationMetrics.map((metric) => [metric, value]));
+  return {
+    evaluation: mapMetrics(null),
+    evaluation_explanations: mapMetrics(explanation),
+    score_confidence: mapMetrics(null),
+    score_explanation: mapMetrics(explanation),
+    supporting_evidence: mapMetrics({ supports: [], limits: [] }),
+    missing_evidence: mapMetrics([
+      'Provide accepted, verified supporting and limiting evidence from at least two distinct sources.'
+    ]),
+    methodology: {
+      name: 'accepted-evidence balance heuristic',
+      warning: 'Scores are heuristic evidence-balance indicators and are unavailable when evidence is insufficient.'
+    }
+  };
+};
+
 export const PRESET_PROJECTS = [
   {
     id: 'waste-segregation',
@@ -139,20 +166,7 @@ export const PRESET_PROJECTS = [
           difficulty: 'Hard'
         }
       ],
-      evaluation: {
-        novelty: 68,
-        innovation: 78,
-        feasibility: 85,
-        research_potential: 75,
-        impact: 82
-      },
-      evaluation_explanations: {
-        novelty: 'Good differentiation from generic waste classifiers by focusing on edge optimization and multi-class contamination handling.',
-        innovation: 'Strong practical value proposition with actionable edge deployment and real-time conveyor integration.',
-        feasibility: 'High feasibility using established open-source tools (YOLOv8, ONNX, OpenCV) and readily accessible hardware.',
-        research_potential: 'Considerable academic and engineering value for capstone demonstrations or conference student tracks.',
-        impact: 'Direct positive ecological alignment with UN Sustainable Development Goals (SDG 11 & 12).'
-      },
+      ...unavailableEvaluation(),
       api_status: [],
       notice: 'Similarity is semantic similarity, not novelty. Analyses are AI-assisted prototypes.'
     }
@@ -240,20 +254,7 @@ export const PRESET_PROJECTS = [
           difficulty: 'Hard'
         }
       ],
-      evaluation: {
-        novelty: 74,
-        innovation: 82,
-        feasibility: 78,
-        research_potential: 88,
-        impact: 92
-      },
-      evaluation_explanations: {
-        novelty: 'Focusing on on-device personalization and artifact rejection provides a novel angle over generic MIT-BIH classifiers.',
-        innovation: 'High life-saving potential for early detection of sudden arrhythmias in remote outpatient care.',
-        feasibility: 'Hardware components (AD8232 ECG sensor + ESP32) are cheap and well documented.',
-        research_potential: 'Very high publication suitability in biomedical engineering and edge computing venues.',
-        impact: 'Direct public health benefits and patient quality of life improvements.'
-      },
+      ...unavailableEvaluation(),
       api_status: [],
       notice: 'Similarity is semantic similarity, not novelty. Analyses are AI-assisted prototypes.'
     }
@@ -312,20 +313,7 @@ export const PRESET_PROJECTS = [
           difficulty: 'Medium'
         }
       ],
-      evaluation: {
-        novelty: 80,
-        innovation: 85,
-        feasibility: 72,
-        research_potential: 90,
-        impact: 88
-      },
-      evaluation_explanations: {
-        novelty: 'Combines zero-trust architecture principles with privacy-preserving federated intelligence.',
-        innovation: 'Crucial for modern industrial operational technology (OT) security.',
-        feasibility: 'Requires simulation testbeds or virtual networks (Mininet/Docker) to showcase properly.',
-        research_potential: 'Extremely high relevance in modern cybersecurity journals.',
-        impact: 'Prevents critical infrastructure downtime and IoT botnet recruitment.'
-      },
+      ...unavailableEvaluation(),
       api_status: [],
       notice: 'Similarity is semantic similarity, not novelty. Analyses are AI-assisted prototypes.'
     }
