@@ -22,3 +22,7 @@ During development, Vite proxies `/api` requests to Flask at , avoiding browser 
 - Limitation/gap/score outputs are explicitly heuristic AI-assisted prototypes, not validated scientific measurements. Missing source facts are shown as unavailable.
 - GitHub discovery is a live repository search and is best-effort.
 - MySQL persistence is used when configured; the app can still run in demo/development mode without it.
+- Every successful live analysis creates a versioned snapshot containing the exact project form, analysis output, source availability/results, and dataset-search status. Snapshot history supports restore, side-by-side comparison, archive/unarchive, deletion, and complete JSON export.
+- Demo Showcase displays preset sample data and is explicitly marked as a demo. When the API and database are available, demo previews are saved as `demo` snapshots; if persistence is unavailable, the UI identifies the preview as unsaved.
+- Snapshot API: `POST /api/project/snapshots` (save a demo), `GET /api/projects`, `GET /api/projects/<id>`, `GET /api/projects/<id>/snapshots`, `GET /api/projects/<id>/snapshots/compare?left=<snapshot-id>&right=<snapshot-id>`, `POST /api/projects/<id>/snapshots/<snapshot-id>/restore`, `POST /api/projects/<id>/snapshots/<snapshot-id>/archive`, `DELETE /api/projects/<id>/snapshots/<snapshot-id>`, and `GET /api/projects/<id>/snapshots/<snapshot-id>/export`.
+- The snapshot table is created by `database/schema.sql`. Re-run the schema after updating an existing database.

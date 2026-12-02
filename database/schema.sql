@@ -4,6 +4,20 @@ CREATE TABLE IF NOT EXISTS projects (
  id BIGINT AUTO_INCREMENT PRIMARY KEY, title VARCHAR(500) NOT NULL, description TEXT NOT NULL,
  domain VARCHAR(120), technologies JSON, project_level VARCHAR(80), created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS project_analysis_snapshots (
+ id BIGINT AUTO_INCREMENT PRIMARY KEY,
+ project_id BIGINT NOT NULL,
+ version INT NOT NULL,
+ mode ENUM('live', 'demo') NOT NULL,
+ snapshot_data JSON NOT NULL,
+ source_status JSON NOT NULL,
+ dataset_status JSON NOT NULL,
+ archived BOOLEAN NOT NULL DEFAULT FALSE,
+ created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+ UNIQUE KEY unique_project_snapshot_version (project_id, version),
+ INDEX idx_project_snapshots_created (project_id, created_at),
+ FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS research_papers (
  id BIGINT AUTO_INCREMENT PRIMARY KEY, title TEXT NOT NULL, abstract LONGTEXT, authors JSON, year INT,
  domain VARCHAR(120), keywords JSON, methodology TEXT, dataset TEXT, limitations TEXT,

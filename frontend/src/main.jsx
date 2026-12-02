@@ -16,7 +16,8 @@ import {
   Zap, 
   Check, 
   Layers,
-  FlaskConical
+  FlaskConical,
+  History
 } from 'lucide-react';
 
 import './index.css';
@@ -34,6 +35,7 @@ import GapsTab from './components/GapsTab';
 import InnovationsTab from './components/InnovationsTab';
 import EvaluationTab from './components/EvaluationTab';
 import ReportTab from './components/ReportTab';
+import SnapshotsTab from './components/SnapshotsTab';
 
 const API = import.meta.env.VITE_API_URL || '';
 
@@ -60,6 +62,9 @@ function App() {
   const [tab, setTab] = useState('Overview');
   const [apiStatus, setApiStatus] = useState('checking');
   const [isDemoActive, setIsDemoActive] = useState(false);
+  const [projectId, setProjectId] = useState(null);
+  const [activeSnapshot, setActiveSnapshot] = useState(null);
+  const [demoSnapshotMessage, setDemoSnapshotMessage] = useState('');
 
   // Sync theme to document
   useEffect(() => {
@@ -91,21 +96,53 @@ function App() {
     setForm((prev) => ({ ...prev, [key]: value }));
   };
 
+  const persistDemoSnapshot = async (project, sampleAnalysis) => {
+    setDemoSnapshotMessage('Saving demo snapshot...');
+    try {
+      const response = await fetch(`${API}/api/project/snapshots`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project, analysis: sampleAnalysis })
+      });
+      const json = await response.json();
+      if (!response.ok) throw new Error(json.error || 'Demo snapshot could not be saved.');
+      setData(json);
+      setProjectId(json.project_id);
+      setActiveSnapshot({
+        id: json.snapshot_id,
+        project_id: json.project_id,
+        version: json.snapshot_version,
+        mode: 'demo',
+        source_status: json.source_status,
+        dataset_status: json.dataset_status,
+        project: json.project,
+        analysis: json
+      });
+      setDemoSnapshotMessage(`Saved as demo snapshot v${json.snapshot_version}; source records are illustrative, not live retrieval.`);
+    } catch (err) {
+      setDemoSnapshotMessage(`Preview only — demo snapshot was not saved: ${err.message}`);
+    }
+  };
+
   // Load preset project into form
   const handleLoadPreset = (preset) => {
-    setForm({
+    const presetForm = {
       title: preset.title,
       description: preset.description,
       domain: preset.domain,
       technologies: [...preset.technologies],
       project_level: preset.project_level
-    });
+    };
+    setForm(presetForm);
     setError('');
 
     // If demo showcase is currently open or user wants preview, load preset analysis
     if (isDemoActive || !data) {
       setData(preset.sampleAnalysis);
       setIsDemoActive(true);
+      setProjectId(null);
+      setActiveSnapshot(null);
+      persistDemoSnapshot(presetForm, preset.sampleAnalysis);
       setTab('Overview');
     }
   };
@@ -115,13 +152,41 @@ function App() {
     if (isDemoActive) {
       setIsDemoActive(false);
       setData(null);
+      setActiveSnapshot(null);
+      setDemoSnapshotMessage('');
     } else {
       const match = PRESET_PROJECTS.find((p) => p.title === form.title) || PRESET_PROJECTS[0];
       setData(match.sampleAnalysis);
       setIsDemoActive(true);
+      setProjectId(null);
+      setActiveSnapshot(null);
       setError('');
+      persistDemoSnapshot(form, match.sampleAnalysis);
       setTab('Overview');
     }
+  };
+
+  const handleRestoreSnapshot = (snapshot, navigate = true) => {
+    if (!snapshot) return;
+    const restoredForm = snapshot.project || {};
+    setForm({
+      title: restoredForm.title || '',
+      description: restoredForm.description || '',
+      domain: restoredForm.domain || '',
+      technologies: Array.isArray(restoredForm.technologies) ? restoredForm.technologies : [],
+      project_level: restoredForm.project_level || ''
+    });
+    setProjectId(snapshot.project_id || restoredForm.id || projectId);
+    setData(snapshot.analysis || null);
+    setActiveSnapshot(snapshot);
+    setIsDemoActive(snapshot.mode === 'demo' || snapshot.analysis?.analysis_mode === 'demo');
+    setError('');
+    if (navigate && snapshot.analysis) setTab('Overview');
+  };
+
+  const handleSelectProject = (id) => {
+    setProjectId(id ? Number(id) : null);
+    setActiveSnapshot(null);
   };
 
   // Analyze via Flask backend
@@ -135,11 +200,23 @@ function App() {
       const response = await fetch(`${API}/api/project/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(form)
+        body: JSON.stringify({ ...form, project_id: projectId })
       });
       const json = await response.json();
       if (!response.ok) throw new Error(json.error || 'Project analysis request failed.');
       setData(json);
+      setProjectId(json.project_id);
+      setActiveSnapshot({
+        id: json.snapshot_id,
+        project_id: json.project_id,
+        version: json.snapshot_version,
+        mode: json.analysis_mode || 'live',
+        created_at: json.snapshot_created_at,
+        source_status: json.source_status,
+        dataset_status: json.dataset_status,
+        project: json.project,
+        analysis: json
+      });
       setTab('Overview');
       setApiStatus('online');
     } catch (err) {
@@ -161,7 +238,8 @@ function App() {
     { id: 'Research Gaps', label: 'Research Gaps', icon: Compass, count: data?.research_gaps?.length },
     { id: 'Innovation', label: 'Innovation', icon: Lightbulb, count: data?.innovations?.length },
     { id: 'Evaluation', label: 'Evaluation', icon: Award, count: null },
-    { id: 'Final Report', label: 'Final Report', icon: FileText, count: null }
+    { id: 'Final Report', label: 'Final Report', icon: FileText, count: null },
+    { id: 'Snapshots', label: 'Snapshots', icon: History, count: null }
   ];
 
   return (
@@ -268,7 +346,13 @@ function App() {
             </div>
 
             {/* Content Display: Empty Welcome Screen OR Active Tab */}
-            {!data ? (
+            {tab === 'Snapshots' ? (
+              <SnapshotsTab
+                projectId={projectId}
+                onProjectChange={handleSelectProject}
+                onRestore={handleRestoreSnapshot}
+              />
+            ) : !data ? (
               <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-3xl p-8 sm:p-12 text-center shadow-xs">
                 <div className="inline-flex p-4 rounded-2xl bg-indigo-50 dark:bg-indigo-950/80 text-indigo-600 dark:text-indigo-400 mb-4 ring-8 ring-indigo-50/50 dark:ring-indigo-950/30">
                   <FlaskConical className="w-8 h-8" />
@@ -329,7 +413,7 @@ function App() {
                     <div className="flex items-center gap-2">
                       <Sparkles className="w-4 h-4 text-amber-500 shrink-0" />
                       <span>
-                        <strong>Demo Showcase Active:</strong> Showing interactive sample analysis for "{form.title}".
+                        <strong>DEMO PREVIEW:</strong> Sample analysis for "{form.title}". {demoSnapshotMessage || 'Sample sources are illustrative, not live retrieval.'}
                       </span>
                     </div>
                     <button
@@ -339,6 +423,13 @@ function App() {
                     >
                       Run Live API Analysis →
                     </button>
+                  </div>
+                )}
+
+                {!isDemoActive && (
+                  <div className="no-print flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200">
+                    <span><strong>LIVE ANALYSIS</strong> · Saved snapshot {activeSnapshot?.version ? `v${activeSnapshot.version}` : ''}</span>
+                    <button type="button" onClick={() => setTab('Snapshots')} className="font-bold underline">View snapshot history</button>
                   </div>
                 )}
 

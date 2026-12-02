@@ -1,13 +1,23 @@
+<<<<<<< Updated upstream
 from datetime import datetime, timezone
 import hashlib
 import io
 import json
 
 from flask import Flask, request, jsonify, make_response
+=======
+import io
+import json
+import logging
+from datetime import date, datetime
+
+from flask import Flask, jsonify, make_response, request
+>>>>>>> Stashed changes
 from flask_cors import CORS
 import mysql.connector
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
+<<<<<<< Updated upstream
 from werkzeug.exceptions import RequestEntityTooLarge
 from config import Config
 from services.analysis import analyze
@@ -33,12 +43,24 @@ app = Flask(__name__)
 app.config.from_object(Config)
 app.config['MAX_CONTENT_LENGTH'] = MAX_DOCUMENT_BYTES + 1024 * 1024
 CORS(app, origins=Config.CORS_ORIGINS.split(','))
+=======
+
+from config import Config
+from services.analysis import analyze
+
+
+app = Flask(__name__)
+app.config.from_object(Config)
+CORS(app, origins=Config.CORS_ORIGINS.split(','))
+logger = logging.getLogger(__name__)
+>>>>>>> Stashed changes
 
 
 def db():
     return mysql.connector.connect(**Config.MYSQL)
 
 
+<<<<<<< Updated upstream
 # Demo records are process-local and are used only when the MySQL connection fails.
 _demo_snapshots = []
 _demo_sources = {}
@@ -751,11 +773,99 @@ def _error_response(code, message, status, details=None):
     return _error(code, message, status, details)
 
 
+=======
+def _json_value(value):
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    return value
+
+
+def _json_text(value):
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _serialize_datetime(value):
+    return value.isoformat() if isinstance(value, (datetime, date)) else value
+
+
+def _source_status(analysis, mode='live'):
+    papers = analysis.get('papers') or []
+    errors = analysis.get('api_status') or {}
+    source_counts = {}
+    for paper in papers:
+        source = paper.get('source') or 'Unknown'
+        source_counts[source] = source_counts.get(source, 0) + 1
+
+    return {
+        source: {
+            'status': 'demo' if mode == 'demo' else (
+                'unavailable' if errors.get(key) else ('available' if source_counts.get(source) else 'no_results')
+            ),
+            'results': source_counts.get(source, 0),
+            'error': errors.get(key),
+        }
+        for key, source in [('semantic_scholar', 'Semantic Scholar'), ('openalex', 'OpenAlex')]
+    }
+
+
+def _dataset_status():
+    return {
+        'status': 'not_searched',
+        'source': 'Hugging Face Datasets',
+        'results': 0,
+        'message': 'Dataset discovery is performed separately on the Datasets tab.',
+    }
+
+
+def _load_snapshot(cursor, project_id, snapshot_id):
+    cursor.execute(
+        'SELECT id, project_id, version, mode, snapshot_data, source_status, dataset_status, '
+        'archived, created_at FROM project_analysis_snapshots WHERE project_id=%s AND id=%s',
+        (project_id, snapshot_id),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return None
+
+    snapshot_data = _json_value(row['snapshot_data']) or {}
+    analysis = snapshot_data.get('analysis') or {}
+    analysis.update({
+        'project_id': row['project_id'],
+        'snapshot_id': row['id'],
+        'snapshot_version': row['version'],
+        'analysis_mode': row['mode'],
+        'source_status': _json_value(row['source_status']) or {},
+        'dataset_status': _json_value(row['dataset_status']) or {},
+    })
+    return {
+        'id': row['id'],
+        'project_id': row['project_id'],
+        'version': row['version'],
+        'mode': row['mode'],
+        'created_at': _serialize_datetime(row['created_at']),
+        'archived': bool(row['archived']),
+        'source_status': _json_value(row['source_status']) or {},
+        'dataset_status': _json_value(row['dataset_status']) or {},
+        'project': snapshot_data.get('project', {}),
+        'analysis': analysis,
+    }
+
+
+def _snapshot_error(error, status=503):
+    logger.exception('Snapshot database operation failed')
+    return jsonify({'error': error}), status
+
+
+>>>>>>> Stashed changes
 @app.get('/api/health')
 def health():
     return jsonify({'status': 'ok'})
 
 
+<<<<<<< Updated upstream
 @app.get('/api/project-snapshots')
 def get_project_snapshots():
     """Returns {data: [{id, project_id, project, analysis, timestamp, version, claims}], mode}."""
@@ -1063,10 +1173,17 @@ def verify_claim():
 @app.get('/api/claims/verifications/<int:verification_id>')
 def get_claim_verification(verification_id):
     """Returns a stored verification and its location-bearing evidence passages."""
+=======
+@app.get('/api/projects')
+def list_projects():
+    connection = None
+    cursor = None
+>>>>>>> Stashed changes
     try:
         connection = db()
         cursor = connection.cursor(dictionary=True)
         cursor.execute(
+<<<<<<< Updated upstream
             'SELECT id, claim_text, category, verification_status, confidence, rationale, methodology, '
             'duplicate_citations_removed, created_at FROM claim_verifications WHERE id=%s',
             (verification_id,),
@@ -1645,10 +1762,82 @@ def get_recommendation_decisions(recommendation_id):
         return jsonify({'data': decisions, 'mode': 'mysql'})
     except mysql.connector.Error:
         return _error('not_found', 'Recommendation not found', 404)
+=======
+            'SELECT p.id, p.title, p.description, p.domain, p.technologies, p.project_level, '
+            'p.created_at, s.id AS latest_snapshot_id, s.version AS latest_snapshot_version, '
+            's.mode AS latest_snapshot_mode '
+            'FROM projects p LEFT JOIN project_analysis_snapshots s ON s.project_id=p.id '
+            'AND s.version=(SELECT MAX(latest.version) FROM project_analysis_snapshots latest '
+            'WHERE latest.project_id=p.id) ORDER BY p.created_at DESC, p.id DESC'
+        )
+        projects = []
+        for row in cursor.fetchall():
+            projects.append({
+                'id': row['id'],
+                'title': row['title'],
+                'description': row['description'],
+                'domain': row['domain'],
+                'technologies': _json_value(row['technologies']) or [],
+                'project_level': row['project_level'],
+                'created_at': _serialize_datetime(row['created_at']),
+                'latest_snapshot_id': row['latest_snapshot_id'],
+                'latest_snapshot_version': row['latest_snapshot_version'],
+                'latest_snapshot_mode': row['latest_snapshot_mode'],
+            })
+        return jsonify({'projects': projects})
+    except Exception:
+        return _snapshot_error('Could not load projects.')
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.get('/api/projects/<int:project_id>')
+def get_project(project_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT id, title, description, domain, technologies, project_level, created_at '
+            'FROM projects WHERE id=%s',
+            (project_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return jsonify({'error': 'Project not found'}), 404
+        project = {
+            'id': row['id'],
+            'title': row['title'],
+            'description': row['description'],
+            'domain': row['domain'],
+            'technologies': _json_value(row['technologies']) or [],
+            'project_level': row['project_level'],
+            'created_at': _serialize_datetime(row['created_at']),
+        }
+        cursor.execute(
+            'SELECT id FROM project_analysis_snapshots WHERE project_id=%s ORDER BY version DESC LIMIT 1',
+            (project_id,),
+        )
+        latest = cursor.fetchone()
+        latest_snapshot = _load_snapshot(cursor, project_id, latest['id']) if latest else None
+        return jsonify({'project': project, 'latest_snapshot': latest_snapshot})
+    except Exception:
+        return _snapshot_error('Could not load project.')
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+>>>>>>> Stashed changes
 
 
 @app.post('/api/project/analyze')
 def project_analyze():
+<<<<<<< Updated upstream
     """Accepts optional evidence IDs; recommendations retain feature/why/problem/difficulty and add
     resources, source_papers, supporting_evidence_ids, evidence_status, confidence methodology and rationale.
     States are inferred, partially_verified or evidence_supported; persistence mode is reported.
@@ -1701,40 +1890,466 @@ def project_analyze():
         title,
     )
     return jsonify(result)
+=======
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Request body must be a JSON object'}), 400
+    title = data.get('title')
+    description = data.get('description')
+    if not isinstance(title, str) or not title.strip() or not isinstance(description, str) or not description.strip():
+        return jsonify({'error': 'Title and description are required'}), 400
+
+    project_data = {
+        'title': title.strip(),
+        'description': description.strip(),
+        'domain': data.get('domain'),
+        'technologies': data.get('technologies') or [],
+        'project_level': data.get('project_level'),
+    }
+    if not isinstance(project_data['technologies'], list):
+        return jsonify({'error': 'Technologies must be a list'}), 400
+
+    project_id = data.get('project_id')
+    if project_id is not None:
+        try:
+            project_id = int(project_id)
+            if project_id < 1:
+                raise ValueError
+        except (TypeError, ValueError):
+            return jsonify({'error': 'project_id must be a positive integer'}), 400
+
+    try:
+        analysis = analyze(project_data)
+    except Exception:
+        logger.exception('Project analysis failed')
+        return jsonify({'error': 'Project analysis failed. Please try again.'}), 502
+
+    source_status = _source_status(analysis)
+    dataset_status = _dataset_status()
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        if project_id is None:
+            cursor.execute(
+                'INSERT INTO projects(title, description, domain, technologies, project_level) '
+                'VALUES(%s, %s, %s, %s, %s)',
+                (
+                    project_data['title'],
+                    project_data['description'],
+                    project_data['domain'],
+                    _json_text(project_data['technologies']),
+                    project_data['project_level'],
+                ),
+            )
+            project_id = cursor.lastrowid
+        else:
+            cursor.execute('SELECT id FROM projects WHERE id=%s FOR UPDATE', (project_id,))
+            if not cursor.fetchone():
+                connection.rollback()
+                return jsonify({'error': 'Project not found'}), 404
+            cursor.execute(
+                'UPDATE projects SET title=%s, description=%s, domain=%s, technologies=%s, project_level=%s '
+                'WHERE id=%s',
+                (
+                    project_data['title'],
+                    project_data['description'],
+                    project_data['domain'],
+                    _json_text(project_data['technologies']),
+                    project_data['project_level'],
+                    project_id,
+                ),
+            )
+
+        cursor.execute(
+            'SELECT COALESCE(MAX(version), 0) + 1 AS next_version '
+            'FROM project_analysis_snapshots WHERE project_id=%s',
+            (project_id,),
+        )
+        version = cursor.fetchone()['next_version']
+        analysis['project'] = project_data
+        analysis['project_id'] = project_id
+        analysis['analysis_mode'] = 'live'
+        analysis['source_status'] = source_status
+        analysis['dataset_status'] = dataset_status
+        snapshot_data = {'project': project_data, 'analysis': analysis}
+        cursor.execute(
+            'INSERT INTO project_analysis_snapshots '
+            '(project_id, version, mode, snapshot_data, source_status, dataset_status) '
+            'VALUES(%s, %s, %s, %s, %s, %s)',
+            (
+                project_id,
+                version,
+                'live',
+                _json_text(snapshot_data),
+                _json_text(source_status),
+                _json_text(dataset_status),
+            ),
+        )
+        snapshot_id = cursor.lastrowid
+        connection.commit()
+        analysis.update({
+            'snapshot_id': snapshot_id,
+            'snapshot_version': version,
+            'snapshot_created_at': datetime.utcnow().isoformat() + 'Z',
+        })
+        return jsonify(analysis)
+    except Exception:
+        if connection:
+            connection.rollback()
+        logger.exception('Analysis succeeded but snapshot persistence failed')
+        return jsonify({'error': 'Analysis could not be saved as a snapshot. Check database availability and try again.'}), 503
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.post('/api/project/snapshots')
+def create_demo_snapshot():
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'error': 'Request body must be a JSON object'}), 400
+    project_data = data.get('project')
+    analysis = data.get('analysis')
+    if not isinstance(project_data, dict) or not isinstance(analysis, dict):
+        return jsonify({'error': 'A project and complete analysis are required'}), 400
+    if not isinstance(analysis.get('papers', []), list):
+        return jsonify({'error': 'Analysis papers must be a list'}), 400
+    title = project_data.get('title')
+    description = project_data.get('description')
+    technologies = project_data.get('technologies') or []
+    if not isinstance(title, str) or not title.strip() or not isinstance(description, str) or not description.strip():
+        return jsonify({'error': 'Title and description are required'}), 400
+    if not isinstance(technologies, list):
+        return jsonify({'error': 'Technologies must be a list'}), 400
+
+    project_data = {
+        'title': title.strip(),
+        'description': description.strip(),
+        'domain': project_data.get('domain'),
+        'technologies': technologies,
+        'project_level': project_data.get('project_level'),
+    }
+    source_status = _source_status(analysis, mode='demo')
+    dataset_status = {
+        'status': 'not_searched',
+        'source': 'Hugging Face Datasets',
+        'results': 0,
+        'message': 'Sample analysis preview; no dataset search was performed.',
+    }
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'INSERT INTO projects(title, description, domain, technologies, project_level) '
+            'VALUES(%s, %s, %s, %s, %s)',
+            (
+                project_data['title'],
+                project_data['description'],
+                project_data['domain'],
+                _json_text(project_data['technologies']),
+                project_data['project_level'],
+            ),
+        )
+        project_id = cursor.lastrowid
+        cursor.execute(
+            'SELECT COALESCE(MAX(version), 0) + 1 AS next_version '
+            'FROM project_analysis_snapshots WHERE project_id=%s',
+            (project_id,),
+        )
+        version = cursor.fetchone()['next_version']
+        analysis.update({
+            'project': project_data,
+            'project_id': project_id,
+            'analysis_mode': 'demo',
+            'source_status': source_status,
+            'dataset_status': dataset_status,
+        })
+        cursor.execute(
+            'INSERT INTO project_analysis_snapshots '
+            '(project_id, version, mode, snapshot_data, source_status, dataset_status) '
+            'VALUES(%s, %s, %s, %s, %s, %s)',
+            (
+                project_id,
+                version,
+                'demo',
+                _json_text({'project': project_data, 'analysis': analysis}),
+                _json_text(source_status),
+                _json_text(dataset_status),
+            ),
+        )
+        snapshot_id = cursor.lastrowid
+        connection.commit()
+        analysis.update({'snapshot_id': snapshot_id, 'snapshot_version': version})
+        return jsonify(analysis)
+    except Exception:
+        if connection:
+            connection.rollback()
+        logger.exception('Demo snapshot persistence failed')
+        return jsonify({'error': 'Demo preview is available, but its snapshot could not be saved.'}), 503
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.get('/api/projects/<int:project_id>/snapshots')
+def list_snapshots(project_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT id, project_id, version, mode, source_status, dataset_status, archived, created_at '
+            'FROM project_analysis_snapshots WHERE project_id=%s ORDER BY version DESC',
+            (project_id,),
+        )
+        snapshots = []
+        for row in cursor.fetchall():
+            snapshots.append({
+                'id': row['id'],
+                'project_id': row['project_id'],
+                'version': row['version'],
+                'mode': row['mode'],
+                'source_status': _json_value(row['source_status']) or {},
+                'dataset_status': _json_value(row['dataset_status']) or {},
+                'archived': bool(row['archived']),
+                'created_at': _serialize_datetime(row['created_at']),
+            })
+        return jsonify({'snapshots': snapshots})
+    except Exception:
+        return _snapshot_error('Could not load snapshot history.')
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.get('/api/projects/<int:project_id>/snapshots/compare')
+def compare_snapshots(project_id):
+    left_id = request.args.get('left')
+    right_id = request.args.get('right')
+    try:
+        left_id, right_id = int(left_id), int(right_id)
+        if left_id == right_id:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Provide two different snapshot IDs as left and right'}), 400
+
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        left = _load_snapshot(cursor, project_id, left_id)
+        right = _load_snapshot(cursor, project_id, right_id)
+        if not left or not right:
+            return jsonify({'error': 'One or both snapshots were not found for this project'}), 404
+        return jsonify({'left': left, 'right': right})
+    except Exception:
+        return _snapshot_error('Could not compare snapshots.')
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.get('/api/projects/<int:project_id>/snapshots/<int:snapshot_id>')
+def get_snapshot(project_id, snapshot_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        snapshot = _load_snapshot(cursor, project_id, snapshot_id)
+        if not snapshot:
+            return jsonify({'error': 'Snapshot not found'}), 404
+        return jsonify({'snapshot': snapshot})
+    except Exception:
+        return _snapshot_error('Could not load snapshot.')
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.post('/api/projects/<int:project_id>/snapshots/<int:snapshot_id>/restore')
+def restore_snapshot(project_id, snapshot_id):
+    return get_snapshot(project_id, snapshot_id)
+
+
+@app.post('/api/projects/<int:project_id>/snapshots/<int:snapshot_id>/archive')
+def archive_snapshot(project_id, snapshot_id):
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict) or not isinstance(data.get('archived'), bool):
+        return jsonify({'error': 'archived must be true or false'}), 400
+
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        cursor.execute(
+            'UPDATE project_analysis_snapshots SET archived=%s WHERE project_id=%s AND id=%s',
+            (data['archived'], project_id, snapshot_id),
+        )
+        if cursor.rowcount == 0:
+            connection.rollback()
+            return jsonify({'error': 'Snapshot not found'}), 404
+        connection.commit()
+        return jsonify({'archived': data['archived']})
+    except Exception:
+        if connection:
+            connection.rollback()
+        return _snapshot_error('Could not update snapshot archive status.')
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.delete('/api/projects/<int:project_id>/snapshots/<int:snapshot_id>')
+def delete_snapshot(project_id, snapshot_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        cursor.execute(
+            'DELETE FROM project_analysis_snapshots WHERE project_id=%s AND id=%s',
+            (project_id, snapshot_id),
+        )
+        if cursor.rowcount == 0:
+            connection.rollback()
+            return jsonify({'error': 'Snapshot not found'}), 404
+        connection.commit()
+        return jsonify({'deleted': True})
+    except Exception:
+        if connection:
+            connection.rollback()
+        return _snapshot_error('Could not delete snapshot.')
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.get('/api/projects/<int:project_id>/snapshots/<int:snapshot_id>/export')
+def export_snapshot(project_id, snapshot_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        snapshot = _load_snapshot(cursor, project_id, snapshot_id)
+        if not snapshot:
+            return jsonify({'error': 'Snapshot not found'}), 404
+        response = make_response(json.dumps(snapshot, ensure_ascii=False, indent=2, default=str))
+        response.headers['Content-Type'] = 'application/json; charset=utf-8'
+        response.headers['Content-Disposition'] = f'attachment; filename=project-{project_id}-snapshot-v{snapshot["version"]}.json'
+        return response
+    except Exception:
+        return _snapshot_error('Could not export snapshot.')
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+>>>>>>> Stashed changes
 @app.get('/api/research/search')
 def search():
- from services.paper_search import search_papers
- q=request.args.get('q','').strip()
- if not q:return jsonify({'error':'q is required'}),400
- papers,errors=search_papers(q); return jsonify({'papers':papers,'errors':errors})
+    from services.paper_search import search_papers
+
+    query = request.args.get('q', '').strip()
+    if not query:
+        return jsonify({'error': 'q is required'}), 400
+    papers, errors = search_papers(query)
+    return jsonify({'papers': papers, 'errors': errors})
+
+
 @app.get('/api/datasets/search')
 def dataset_search():
- from requests.exceptions import RequestException
- from services.dataset_search import DATASET_MODEL_NAME, search_datasets
- q=request.args.get('q','').strip()
- if not q:return jsonify({'error':'q is required'}),400
- if len(q)>200:return jsonify({'error':'q must be 200 characters or fewer'}),400
- try:
-  datasets=search_datasets(q)
- except (RequestException, ValueError, OSError, RuntimeError, ImportError) as e:
-  return jsonify({'error':f'Dataset search failed: {e}'}),502
- return jsonify({'datasets':datasets,'source':'Hugging Face Datasets','model':DATASET_MODEL_NAME})
+    from requests.exceptions import RequestException
+    from services.dataset_search import DATASET_MODEL_NAME, search_datasets
+
+    query = request.args.get('q', '').strip()
+    if not query:
+        return jsonify({'error': 'q is required'}), 400
+    if len(query) > 200:
+        return jsonify({'error': 'q must be 200 characters or fewer'}), 400
+    try:
+        datasets = search_datasets(query)
+    except (RequestException, ValueError, OSError, RuntimeError, ImportError) as error:
+        return jsonify({'error': f'Dataset search failed: {error}'}), 502
+    return jsonify({'datasets': datasets, 'source': 'Hugging Face Datasets', 'model': DATASET_MODEL_NAME})
+
+
 @app.post('/api/research/compare')
 @app.post('/api/research/similarity')
-def compare(): return project_analyze()
+def compare():
+    return project_analyze()
+
+
 @app.post('/api/research/gaps')
 @app.post('/api/project/innovations')
 @app.post('/api/project/evaluate')
-def derived(): return project_analyze()
-@app.get('/api/project/report/<int:pid>')
-def report(pid):
- # printable HTML/PDF generated from saved project is intentionally safe if DB is not configured
- try:
-  conn=db(); cur=conn.cursor(dictionary=True); cur.execute('SELECT * FROM projects WHERE id=%s',(pid,)); p=cur.fetchone(); cur.close(); conn.close()
- except Exception: p=None
- if not p:return jsonify({'error':'Project not found or database unavailable'}),404
- buf=io.BytesIO(); c=canvas.Canvas(buf,pagesize=letter); y=750
- for line in ['AI-Powered Student Project Research & Innovation Platform','Project: '+p['title'],'Description: '+p['description'],'','This saved-project summary does not include an analysis snapshot. Run analysis again to generate a complete report.']:
-  c.drawString(50,y,line[:105]); y-=24
- c.save(); buf.seek(0); resp=make_response(buf.read()); resp.headers['Content-Type']='application/pdf'; resp.headers['Content-Disposition']=f'attachment; filename=project-{pid}-report.pdf'; return resp
-if __name__=='__main__': app.run(debug=True,port=5000)
+def derived():
+    return project_analyze()
+
+
+@app.get('/api/project/report/<int:project_id>')
+def report(project_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute('SELECT * FROM projects WHERE id=%s', (project_id,))
+        project = cursor.fetchone()
+    except Exception:
+        logger.exception('Could not load project for report')
+        project = None
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+    if not project:
+        return jsonify({'error': 'Project not found or database unavailable'}), 404
+
+    buffer = io.BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=letter)
+    y = 750
+    for line in [
+        'AI-Powered Student Project Research & Innovation Platform',
+        'Project: ' + project['title'],
+        'Description: ' + project['description'],
+        '',
+        'Run analysis to view the complete versioned analysis snapshots.',
+    ]:
+        pdf.drawString(50, y, line[:105])
+        y -= 24
+    pdf.save()
+    buffer.seek(0)
+    response = make_response(buffer.read())
+    response.headers['Content-Type'] = 'application/pdf'
+    response.headers['Content-Disposition'] = f'attachment; filename=project-{project_id}-report.pdf'
+    return response
+
+
+if __name__ == '__main__':
+    app.run(debug=True, port=5000)
