@@ -2477,6 +2477,26 @@ def search():
     return jsonify({'papers': papers, 'errors': errors})
 
 
+@app.get('/api/research/trends')
+def research_trends():
+    """Returns frontend-ready publication, keyword, citation, and collaboration trends."""
+    from services.paper_search import search_papers
+    from services.research_trends import build_research_trends
+
+    query = request.args.get('q', '').strip()
+    if not query:
+        return _error('validation_error', 'q is required', 400)
+    if len(query) > 200:
+        return _error('validation_error', 'q must be 200 characters or fewer', 400)
+    try:
+        papers, errors = search_papers(query, limit=50)
+        trends = build_research_trends(query, papers, errors)
+    except Exception:
+        logger.exception('Research trend analysis failed')
+        return _error('trend_analysis_failed', 'Research trends could not be calculated', 502)
+    return jsonify({'data': trends})
+
+
 @app.post('/api/novelty/search')
 def novelty_search():
     """Searches academic and configured patent sources as a novelty-search aid."""
