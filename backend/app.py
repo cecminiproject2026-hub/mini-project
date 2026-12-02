@@ -1,12 +1,53 @@
+<<<<<<< Updated upstream
 from flask import Flask,request,jsonify,make_response
+=======
+from datetime import datetime, timezone
+import hashlib
+import io
+import json
+import logging
+from datetime import date
+
+from flask import Flask, request, jsonify, make_response
+>>>>>>> Stashed changes
 from flask_cors import CORS
 from config import Config
 from services.analysis import analyze
 import mysql.connector, json, io
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
+<<<<<<< Updated upstream
 app=Flask(__name__); app.config.from_object(Config); CORS(app,origins=Config.CORS_ORIGINS.split(','))
 #Test
+=======
+from werkzeug.exceptions import RequestEntityTooLarge
+from config import Config
+from services.analysis import analyze
+from services.claim_verification import (
+    METHODOLOGY as CLAIM_VERIFICATION_METHODOLOGY,
+    citation_identity,
+    select_evidence,
+    verification_result,
+)
+from services.document_ingestion import (
+    DocumentIngestionError,
+    MAX_DOCUMENT_BYTES,
+    extract_document,
+    fetch_public_document,
+)
+from services.evaluation import (
+    calculate_evaluation,
+    validate_evaluation_evidence,
+)
+from services.recommendations import generate_recommendations
+app = Flask(__name__)
+app.config.from_object(Config)
+app.config['MAX_CONTENT_LENGTH'] = MAX_DOCUMENT_BYTES + 1024 * 1024
+CORS(app, origins=Config.CORS_ORIGINS.split(','))
+logger = logging.getLogger(__name__)
+
+
+>>>>>>> Stashed changes
 def db():
  return mysql.connector.connect(**Config.MYSQL)
 @app.get('/api/health')
