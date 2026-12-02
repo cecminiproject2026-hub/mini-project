@@ -55,6 +55,10 @@ from services.experiment_plans import (
     render_experiment_plan_markdown,
     validate_experiment_plan,
 )
+from services.workload_estimator import (
+    EstimatorConfigurationError,
+    estimate_workload,
+)
 
 app = Flask(__name__)
 app.config.from_object(Config)
@@ -215,7 +219,11 @@ def enforce_project_privacy():
         match = re.match(r'^/api/projects/(\d+)(?:/|$)', path)
         if match:
             protected_project_id = match.group(1)
-            if (
+            if '/hardware-scenarios' in path and request.method in {'POST', 'DELETE'}:
+                role_required = {'owner', 'student', 'advisor'}
+            elif '/hardware-estimates' in path and request.method == 'POST':
+                role_required = {'owner', 'student', 'advisor'}
+            elif (
                 (request.method == 'DELETE' and '/repository-references' not in path)
                 or path.endswith('/archive')
             ):
@@ -2928,6 +2936,145 @@ def _experiment_plan_response(row):
         'created_at': _serialize_datetime(row['created_at']),
         'updated_at': _serialize_datetime(row['updated_at']),
     }
+
+
+def _hardware_scenario_response(row):
+    scenario = row['scenario_data']
+    if isinstance(scenario, str):
+        scenario = json.loads(scenario)
+    if not isinstance(scenario, dict):
+        raise ValueError('Saved hardware scenario data is invalid.')
+    return {
+        'id': row['id'],
+        'project_id': row['project_id'],
+        'name': row['scenario_name'],
+        'inputs': scenario['inputs'],
+        'estimate': scenario['estimate'],
+        'created_at': _serialize_datetime(row['created_at']),
+    }
+
+
+@app.post('/api/projects/<int:project_id>/hardware-estimates/preview')
+def preview_hardware_estimate(project_id):
+    body = request.get_json(silent=True)
+    if not _is_object(body):
+        return _error('validation_error', 'Request body must be a JSON object.', 400)
+    try:
+        return jsonify({'project_id': project_id, 'estimate': estimate_workload(body)})
+    except ValueError as error:
+        return _error('validation_error', str(error), 400)
+    except EstimatorConfigurationError:
+        logger.exception('Could not load hardware estimator configuration')
+        return _error(
+            'estimator_configuration_unavailable',
+            'Hardware estimates are unavailable because the reference configuration is invalid.',
+            503,
+        )
+
+
+@app.get('/api/projects/<int:project_id>/hardware-scenarios')
+def list_hardware_scenarios(project_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT id, project_id, scenario_name, scenario_data, created_at '
+            'FROM project_hardware_scenarios WHERE project_id=%s ORDER BY created_at DESC, id DESC LIMIT 100',
+            (project_id,),
+        )
+        return jsonify({
+            'project_id': project_id,
+            'scenarios': [_hardware_scenario_response(row) for row in cursor.fetchall()],
+        })
+    except mysql.connector.Error:
+        logger.exception('Could not load hardware scenarios')
+        return _error('hardware_scenarios_unavailable', 'Saved hardware scenarios could not be loaded.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.post('/api/projects/<int:project_id>/hardware-scenarios')
+def save_hardware_scenario(project_id):
+    body = request.get_json(silent=True)
+    if not _is_object(body):
+        return _error('validation_error', 'Request body must be a JSON object.', 400)
+    scenario_name, error = _required_text(body, 'name', 200)
+    if error:
+        return _error('validation_error', error, 400)
+    try:
+        estimate = estimate_workload(body.get('inputs'))
+    except ValueError as error:
+        return _error('validation_error', str(error), 400)
+    except EstimatorConfigurationError:
+        logger.exception('Could not load hardware estimator configuration')
+        return _error(
+            'estimator_configuration_unavailable',
+            'Hardware scenarios cannot be saved because the reference configuration is invalid.',
+            503,
+        )
+    scenario_data = {'inputs': estimate['inputs'], 'estimate': estimate}
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        actor = getattr(g, 'current_user', None) or {}
+        cursor.execute(
+            'INSERT INTO project_hardware_scenarios(project_id, scenario_name, scenario_data, created_by) '
+            'VALUES(%s, %s, %s, %s)',
+            (project_id, scenario_name.strip(), _json_text(scenario_data), actor.get('id')),
+        )
+        scenario_id = cursor.lastrowid
+        cursor.execute(
+            'SELECT id, project_id, scenario_name, scenario_data, created_at '
+            'FROM project_hardware_scenarios WHERE id=%s AND project_id=%s',
+            (scenario_id, project_id),
+        )
+        row = cursor.fetchone()
+        connection.commit()
+        return jsonify({'scenario': _hardware_scenario_response(row)}), 201
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not save hardware scenario')
+        return _error('hardware_scenario_save_failed', 'Hardware scenario could not be saved.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.delete('/api/projects/<int:project_id>/hardware-scenarios/<int:scenario_id>')
+def delete_hardware_scenario(project_id, scenario_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        cursor.execute(
+            'DELETE FROM project_hardware_scenarios WHERE id=%s AND project_id=%s',
+            (scenario_id, project_id),
+        )
+        if cursor.rowcount == 0:
+            return _error('not_found', 'Saved hardware scenario not found.', 404)
+        connection.commit()
+        return jsonify({'deleted': True})
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not delete hardware scenario')
+        return _error('hardware_scenario_delete_failed', 'Hardware scenario could not be deleted.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
 
 
 @app.post('/api/projects/<int:project_id>/experiment-plans/template')

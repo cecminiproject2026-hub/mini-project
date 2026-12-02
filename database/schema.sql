@@ -129,6 +129,17 @@ CREATE TABLE IF NOT EXISTS project_experiment_plans (
  FOREIGN KEY(created_by) REFERENCES users(id) ON DELETE SET NULL,
  FOREIGN KEY(updated_by) REFERENCES users(id) ON DELETE SET NULL
 );
+CREATE TABLE IF NOT EXISTS project_hardware_scenarios (
+ id BIGINT AUTO_INCREMENT PRIMARY KEY,
+ project_id BIGINT NOT NULL,
+ scenario_name VARCHAR(200) NOT NULL,
+ scenario_data JSON NOT NULL,
+ created_by BIGINT NULL,
+ created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ INDEX idx_hardware_scenarios_project_created (project_id, created_at, id),
+ FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+ FOREIGN KEY(created_by) REFERENCES users(id) ON DELETE SET NULL
+);
 CREATE TABLE IF NOT EXISTS research_papers (
  id BIGINT AUTO_INCREMENT PRIMARY KEY, title TEXT NOT NULL, abstract LONGTEXT, authors JSON, year INT,
  domain VARCHAR(120), keywords JSON, methodology TEXT, dataset TEXT, limitations TEXT,

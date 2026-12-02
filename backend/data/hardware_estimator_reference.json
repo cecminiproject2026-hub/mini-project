@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "description": "Editable planning coefficients, not benchmark measurements. Calibrate these values against your own workloads and hardware.",
+  "time_range_factors": {
+    "low": 0.6,
+    "expected": 1.0,
+    "high": 2.0
+  },
+  "storage_multipliers": {
+    "low": 1.5,
+    "expected": 2.0,
+    "high": 3.0
+  },
+  "workloads": {
+    "tabular_ml": {
+      "label": "Tabular machine learning",
+      "training_hours_per_gb_epoch": 0.12,
+      "inference_items_per_gb": 250000,
+      "inference_multiplier": 1.0,
+      "artifact_storage_gb": 1.0,
+      "reference_model_size_b": null,
+      "assumption": "Generic tabular pipeline; feature engineering and hyperparameter search are excluded."
+    },
+    "image_classification": {
+      "label": "Image classification",
+      "training_hours_per_gb_epoch": 0.45,
+      "inference_items_per_gb": 5000,
+      "inference_multiplier": 1.0,
+      "artifact_storage_gb": 4.0,
+      "reference_model_size_b": null,
+      "assumption": "Image preprocessing, augmentation, and validation are represented only by the range."
+    },
+    "object_detection": {
+      "label": "Object detection",
+      "training_hours_per_gb_epoch": 0.9,
+      "inference_items_per_gb": 2500,
+      "inference_multiplier": 1.5,
+      "artifact_storage_gb": 8.0,
+      "reference_model_size_b": null,
+      "assumption": "Detection workload coefficient is intentionally higher than image classification."
+    },
+    "llm_finetuning": {
+      "label": "Large language model fine-tuning",
+      "training_hours_per_gb_epoch": 2.0,
+      "inference_items_per_gb": 1000,
+      "inference_multiplier": 4.0,
+      "artifact_storage_gb_per_billion_params": 2.5,
+      "reference_model_size_b": 7.0,
+      "assumption": "Linear scaling by model parameter count; quantization, sequence length, and fine-tuning method vary substantially."
+    }
+  },
+  "hardware": {
+    "cpu_4vcpu": {
+      "label": "Generic CPU - 4 vCPU",
+      "training_multiplier": 4.0,
+      "inference_items_per_hour": 200000,
+      "max_model_size_b": 0.5,
+      "assumption": "Generic CPU planning profile; SIMD, memory bandwidth, and implementation are not modeled."
+    },
+    "gpu_t4": {
+      "label": "Generic GPU - T4 class",
+      "training_multiplier": 1.0,
+      "inference_items_per_hour": 1200000,
+      "max_model_size_b": 7.0,
+      "assumption": "Generic T4-class planning profile; actual memory and throughput depend on provider and configuration."
+    },
+    "gpu_a10": {
+      "label": "Generic GPU - A10 class",
+      "training_multiplier": 0.55,
+      "inference_items_per_hour": 2200000,
+      "max_model_size_b": 13.0,
+      "assumption": "Generic A10-class planning profile; actual memory and throughput depend on provider and configuration."
+    },
+    "gpu_a100": {
+      "label": "Generic GPU - A100 class",
+      "training_multiplier": 0.25,
+      "inference_items_per_hour": 5000000,
+      "max_model_size_b": 70.0,
+      "assumption": "Generic A100-class planning profile; actual memory and throughput depend on provider and configuration."
+    }
+  }
+}
