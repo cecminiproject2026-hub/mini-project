@@ -10,6 +10,8 @@ export default function DatasetsTab({ form }) {
   const [error, setError] = useState('');
   const [searched, setSearched] = useState(false);
   const latestSearch = useRef(0);
+  const formRef = useRef(form);
+  formRef.current = form;
 
   const runSearch = useCallback(async (cleanQuery) => {
     const requestId = ++latestSearch.current;
@@ -23,9 +25,16 @@ export default function DatasetsTab({ form }) {
     setBusy(true);
     setError('');
     try {
-      const response = await fetch(`${API}/api/datasets/search?q=${encodeURIComponent(cleanQuery)}`);
+      const response = await fetch(`${API}/api/datasets/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...formRef.current, q: cleanQuery }),
+      });
       const result = await response.json();
-      if (!response.ok) throw new Error(result.error || 'Dataset search failed.');
+      if (!response.ok) {
+        const message = typeof result.error === 'string' ? result.error : result.error?.message;
+        throw new Error(message || 'Dataset search failed.');
+      }
       if (requestId !== latestSearch.current) return;
       setDatasets(result.datasets || []);
       setSearched(true);
@@ -43,7 +52,7 @@ export default function DatasetsTab({ form }) {
     const projectQuery = form.title.trim();
     setQuery(projectQuery);
     runSearch(projectQuery);
-  }, [form.title, runSearch]);
+  }, [form.title, form.description, form.domain, form.technologies, runSearch]);
 
   const search = (event) => {
     event.preventDefault();
@@ -58,9 +67,9 @@ export default function DatasetsTab({ form }) {
             <Database className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="font-bold text-slate-900 dark:text-white">Find Free Datasets</h2>
+            <h2 className="font-bold text-slate-900 dark:text-white">Dataset Suitability Checker</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Search public, ungated datasets on Hugging Face for your project topic.
+              Search Hugging Face datasets for your project and review access and suitability metadata.
             </p>
           </div>
         </div>
@@ -87,7 +96,7 @@ export default function DatasetsTab({ form }) {
           </button>
         </form>
         <p className="text-[11px] text-slate-400 mt-3">
-          Dataset access is free to browse; usage rights and any download conditions depend on each dataset’s license.
+          Access status and license metadata may be incomplete. Unknown usage rights stay unknown; check the dataset card before use.
         </p>
       </section>
 
@@ -126,10 +135,41 @@ export default function DatasetsTab({ form }) {
               <p className="text-xs text-slate-600 dark:text-slate-300 mt-3 leading-relaxed line-clamp-3">{dataset.description}</p>
             )}
             <div className="flex flex-wrap gap-x-4 gap-y-2 mt-4 text-[11px] text-slate-500 dark:text-slate-400">
-              <span className="inline-flex items-center gap-1"><Download className="w-3.5 h-3.5" />{Number(dataset.downloads || 0).toLocaleString()} downloads</span>
+              <span className="inline-flex items-center gap-1"><Download className="w-3.5 h-3.5" />{dataset.downloads == null ? 'Downloads unavailable' : `${Number(dataset.downloads).toLocaleString()} downloads`}</span>
               <span className="inline-flex items-center gap-1"><Heart className="w-3.5 h-3.5" />{Number(dataset.likes || 0).toLocaleString()} likes</span>
-              <span>License: {dataset.license || 'Not specified'}</span>
+              <span>License: {dataset.license || 'Unknown'}</span>
             </div>
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 mt-4 text-[11px] text-slate-600 dark:text-slate-300">
+              <span>Suitability estimate: {dataset.suitability?.score == null ? 'Unavailable' : `${dataset.suitability.score}% topical relevance`}</span>
+              <span>License category: {dataset.license_category || 'unknown'}</span>
+              <span>Commercial use: {dataset.commercial_use || 'unknown'}</span>
+              <span>Academic use: {dataset.academic_use || 'unknown'}</span>
+              <span>Size: {dataset.size_bytes == null ? 'Unavailable' : `${(dataset.size_bytes / (1024 ** 3)).toFixed(2)} GiB`}</span>
+              <span>Language: {dataset.language?.length ? dataset.language.join(', ') : 'Unknown'}</span>
+              <span>Format: {dataset.formats?.length ? dataset.formats.join(', ') : 'Unknown'}</span>
+              <span>Access: {dataset.gating_status || 'unknown'}</span>
+              <span>Update frequency: {dataset.update_frequency?.value || 'Unknown'}</span>
+            </div>
+            {dataset.suitability?.explanation && (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-2">{dataset.suitability.explanation}</p>
+            )}
+            {Object.keys(dataset.risk_flags || {}).length > 0 && (
+              <div className="mt-4">
+                <h4 className="text-[11px] font-bold text-slate-700 dark:text-slate-200">Risk review flags</h4>
+                <div className="grid gap-1 mt-1 sm:grid-cols-2">
+                  {Object.entries(dataset.risk_flags).map(([name, flag]) => (
+                    <p key={name} className="text-[10px] text-slate-500 dark:text-slate-400">
+                      <span className="font-semibold capitalize">{name}: {flag.level}</span> — {flag.reason}
+                    </p>
+                  ))}
+                </div>
+              </div>
+            )}
+            {dataset.metadata_warnings?.length > 0 && (
+              <ul className="mt-3 space-y-1 text-[10px] text-amber-700 dark:text-amber-300" aria-label="Missing metadata warnings">
+                {dataset.metadata_warnings.slice(0, 4).map((warning) => <li key={warning}>• {warning}</li>)}
+              </ul>
+            )}
             {dataset.tags?.length > 0 && (
               <div className="flex flex-wrap gap-1.5 mt-3">
                 {dataset.tags.map((tag) => (

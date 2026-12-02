@@ -2535,21 +2535,130 @@ def novelty_search():
     return jsonify({'data': result})
 
 
-@app.get('/api/datasets/search')
+def _validate_dataset_filters(filters):
+    if not _is_object(filters):
+        return None, 'filters must be a JSON object'
+    allowed = {
+        'license', 'license_category', 'commercial_use', 'academic_use',
+        'gating_status', 'format', 'min_suitability', 'risk', 'risk_level',
+    }
+    if set(filters) - allowed:
+        return None, f'Unsupported dataset filters: {", ".join(sorted(set(filters) - allowed))}'
+    normalized = {}
+    for key in ('license', 'format'):
+        value = filters.get(key)
+        if value is not None:
+            if not isinstance(value, str) or not value.strip() or len(value) > 120:
+                return None, f'{key} must be a non-empty string of 120 characters or fewer'
+            normalized[key] = value.strip()
+    choices = {
+        'license_category': {
+            'unknown', 'permissive', 'public_domain', 'attribution', 'share_alike',
+            'no_derivatives', 'noncommercial', 'copyleft',
+        },
+        'commercial_use': {'allowed', 'allowed_with_conditions', 'not_allowed', 'unknown'},
+        'academic_use': {'allowed', 'allowed_with_conditions', 'not_allowed', 'unknown'},
+        'gating_status': {'gated', 'ungated', 'unknown'},
+        'risk': {'licensing', 'bias', 'size', 'privacy', 'provenance'},
+        'risk_level': {'low', 'medium', 'high', 'unknown', 'review_required'},
+    }
+    for key, allowed_values in choices.items():
+        value = filters.get(key)
+        if value is not None:
+            if not isinstance(value, str) or value not in allowed_values:
+                return None, f'{key} must be one of {", ".join(sorted(allowed_values))}'
+            normalized[key] = value
+    minimum = filters.get('min_suitability')
+    if minimum is not None:
+        if isinstance(minimum, bool) or not isinstance(minimum, (int, float)) or not 0 <= minimum <= 100:
+            return None, 'min_suitability must be a number from 0 to 100'
+        normalized['min_suitability'] = float(minimum)
+    if bool(normalized.get('risk')) != bool(normalized.get('risk_level')):
+        return None, 'risk and risk_level must be provided together'
+    return normalized, None
+
+
+@app.route('/api/datasets/search', methods=['GET', 'POST'])
 def dataset_search():
     from requests.exceptions import RequestException
     from services.dataset_search import DATASET_MODEL_NAME, search_datasets
 
-    query = request.args.get('q', '').strip()
+    if request.method == 'POST':
+        body = request.get_json(silent=True)
+        if not _is_object(body):
+            return _error('validation_error', 'Request body must be a JSON object', 400)
+        query_parts = []
+        for field, max_length in (('q', 200), ('title', 500), ('description', 5000), ('domain', 200)):
+            value = body.get(field)
+            if value is not None:
+                if not isinstance(value, str) or len(value) > max_length:
+                    return _error('validation_error', f'{field} must be a string of {max_length} characters or fewer', 400)
+                if value.strip():
+                    query_parts.append(value.strip())
+        technologies = body.get('technologies', [])
+        if (
+            not isinstance(technologies, list) or len(technologies) > 100 or
+            any(not isinstance(item, str) or not item.strip() or len(item) > 120 for item in technologies)
+        ):
+            return _error('validation_error', 'technologies must be a list of up to 100 non-empty strings', 400)
+        query_parts.extend(item.strip() for item in technologies)
+        query = ' '.join(query_parts)
+        filters = body.get('filters', {})
+        include_gated = body.get('include_gated', False)
+        if not isinstance(include_gated, bool):
+            return _error('validation_error', 'include_gated must be true or false', 400)
+    else:
+        query_parts = []
+        for field, max_length in (('q', 200), ('description', 5000), ('domain', 200)):
+            value = request.args.get(field, '').strip()
+            if len(value) > max_length:
+                return _error('validation_error', f'{field} must be {max_length} characters or fewer', 400)
+            if value:
+                query_parts.append(value)
+        technologies = request.args.get('technologies', '')
+        if len(technologies) > 2000:
+            return _error('validation_error', 'technologies must be 2000 characters or fewer', 400)
+        query_parts.extend(item.strip() for item in technologies.split(',') if item.strip())
+        query = ' '.join(query_parts)
+        filters = {
+            key: request.args.get(key)
+            for key in (
+                'license', 'license_category', 'commercial_use', 'academic_use',
+                'gating_status', 'format', 'min_suitability', 'risk', 'risk_level',
+            )
+            if request.args.get(key) is not None
+        }
+        if filters.get('min_suitability') is not None:
+            try:
+                filters['min_suitability'] = float(filters['min_suitability'])
+            except ValueError:
+                return _error('validation_error', 'min_suitability must be a number from 0 to 100', 400)
+        include_gated_value = request.args.get('include_gated', 'false').casefold()
+        if include_gated_value not in {'true', 'false'}:
+            return _error('validation_error', 'include_gated must be true or false', 400)
+        include_gated = include_gated_value == 'true'
+
     if not query:
-        return jsonify({'error': 'q is required'}), 400
-    if len(query) > 200:
-        return jsonify({'error': 'q must be 200 characters or fewer'}), 400
+        return _error('validation_error', 'q or project description fields are required', 400)
+    if len(query) > 7000:
+        return _error('validation_error', 'Combined project search text must be 7000 characters or fewer', 400)
+    filters, filter_error = _validate_dataset_filters(filters)
+    if filter_error:
+        return _error('validation_error', filter_error, 400)
+    if filters.get('gating_status') == 'gated':
+        include_gated = True
     try:
-        datasets = search_datasets(query)
+        datasets = search_datasets(query, include_gated=include_gated, filters=filters)
     except (RequestException, ValueError, OSError, RuntimeError, ImportError) as error:
         return jsonify({'error': f'Dataset search failed: {error}'}), 502
-    return jsonify({'datasets': datasets, 'source': 'Hugging Face Datasets', 'model': DATASET_MODEL_NAME})
+    return jsonify({
+        'datasets': datasets,
+        'source': 'Hugging Face Datasets',
+        'model': DATASET_MODEL_NAME,
+        'query': query,
+        'filters': filters,
+        'include_gated': include_gated,
+    })
 
 
 @app.post('/api/research/compare')
