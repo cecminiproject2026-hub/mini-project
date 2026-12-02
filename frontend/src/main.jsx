@@ -516,7 +516,12 @@ function App() {
                 )}
 
                 {tab === 'Final Report' && (
-                  <ReportTab data={data} form={form} />
+                  <ReportTab
+                    data={data}
+                    form={form}
+                    projectId={projectId}
+                    snapshot={activeSnapshot}
+                  />
                 )}
 
                 {/* Transparency Notice Footer */}

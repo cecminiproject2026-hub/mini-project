@@ -1,4 +1,3 @@
-import io
 import json
 import logging
 import re
@@ -8,8 +7,6 @@ import hashlib
 from flask import Flask, jsonify, make_response, request
 from flask_cors import CORS
 import mysql.connector
-from reportlab.lib.pagesizes import letter
-from reportlab.pdfgen import canvas
 from werkzeug.exceptions import RequestEntityTooLarge
 from config import Config
 from services.analysis import (
@@ -36,6 +33,16 @@ from services.evaluation import (
 from services.recommendations import generate_recommendations
 from services.novelty_search import search_novelty_sources
 from services.paper_review import extract_paper_review
+from services.report_export import (
+    build_report,
+    missing_export_requirements,
+    render_bibtex,
+    render_html,
+    render_markdown,
+    render_pdf,
+    render_ris,
+    render_zotero,
+)
 
 app = Flask(__name__)
 app.config.from_object(Config)
@@ -2847,41 +2854,243 @@ def review_research_gap(gap_id):
 
 @app.get('/api/project/report/<int:project_id>')
 def report(project_id):
+    export_format = request.args.get('format', 'pdf').lower()
+    if export_format not in {'preview', 'json', 'html', 'pdf', 'markdown', 'bibtex', 'ris', 'zotero'}:
+        return _error('validation_error', 'Unsupported report format', 400)
+    requested_snapshot = request.args.get('snapshot_id')
+    if requested_snapshot is not None and (
+        not requested_snapshot.isdigit() or int(requested_snapshot) < 1
+    ):
+        return _error('validation_error', 'snapshot_id must be a positive integer', 400)
+
     connection = None
     cursor = None
+    mode = 'mysql'
+    snapshot = None
+    report_data = None
     try:
         connection = db()
         cursor = connection.cursor(dictionary=True)
-        cursor.execute('SELECT * FROM projects WHERE id=%s', (project_id,))
+        cursor.execute(
+            'SELECT id, title, description, domain, technologies, project_level '
+            'FROM projects WHERE id=%s',
+            (project_id,),
+        )
         project = cursor.fetchone()
+        if project is None:
+            return _error('not_found', 'Project not found', 404)
+
+        if requested_snapshot:
+            cursor.execute(
+                'SELECT id, project_id, version, mode, snapshot_data, source_status, dataset_status, created_at '
+                'FROM project_analysis_snapshots WHERE project_id=%s AND id=%s',
+                (project_id, int(requested_snapshot)),
+            )
+        else:
+            cursor.execute(
+                'SELECT id, project_id, version, mode, snapshot_data, source_status, dataset_status, created_at '
+                'FROM project_analysis_snapshots WHERE project_id=%s '
+                'ORDER BY version DESC, id DESC LIMIT 1',
+                (project_id,),
+            )
+        snapshot = cursor.fetchone()
+        if snapshot is None:
+            return _error('not_found', 'No analysis snapshot was found for this project', 404)
+
+        snapshot_data = _json_value(snapshot.get('snapshot_data')) or {}
+        analysis = snapshot_data.get('analysis') or {}
+        project_data = snapshot_data.get('project') or {}
+        project.update({
+            key: value for key, value in project_data.items()
+            if value is not None
+        })
+        if isinstance(project.get('technologies'), str):
+            project['technologies'] = _json_value(project['technologies']) or []
+
+        evidence_ids = set()
+
+        def collect_evidence_ids(value):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key == 'evidence_id' and isinstance(item, (int, str)) and str(item).isdigit():
+                        evidence_ids.add(int(item))
+                    elif key.endswith('_evidence_ids') or (
+                        key in {'supports', 'limits'} and isinstance(item, list)
+                    ):
+                        if not isinstance(item, list):
+                            continue
+                        evidence_ids.update(
+                            int(record_id) for record_id in item
+                            if isinstance(record_id, (int, str)) and str(record_id).isdigit()
+                        )
+                    else:
+                        collect_evidence_ids(item)
+            elif isinstance(value, list):
+                for item in value:
+                    collect_evidence_ids(item)
+
+        collect_evidence_ids(analysis)
+        evidence_records = [
+            item for item in analysis.get('evidence', [])
+            if isinstance(item, dict) and item.get('quoted_text')
+        ] if isinstance(analysis.get('evidence'), list) else []
+        report_claims = list(analysis.get('claims') or [])
+
+        if evidence_ids:
+            placeholders = ','.join(['%s'] * len(evidence_ids))
+            ids = tuple(sorted(evidence_ids))
+            cursor.execute(
+                'SELECT e.id, e.quoted_text, e.page_or_section, e.claim_type, e.confidence, '
+                's.title AS source_title, s.authors AS source_authors, s.year AS source_year, '
+                's.doi AS source_doi, s.url AS source_url, s.abstract AS source_abstract, '
+                's.source_provider FROM evidence_records e '
+                'JOIN evidence_sources s ON s.id=e.source_id '
+                f'WHERE e.id IN ({placeholders})',
+                ids,
+            )
+            stored_evidence = cursor.fetchall()
+            cursor.execute(
+                'SELECT review.evidence_id, review.decision FROM evidence_reviews review '
+                'JOIN (SELECT evidence_id, MAX(id) AS latest_id FROM evidence_reviews '
+                f'WHERE evidence_id IN ({placeholders}) GROUP BY evidence_id) latest '
+                'ON latest.latest_id=review.id',
+                ids,
+            )
+            reviews = {row['evidence_id']: row['decision'] for row in cursor.fetchall()}
+            for record in stored_evidence:
+                evidence_records.append({
+                    'id': record['id'],
+                    'quoted_text': record['quoted_text'],
+                    'page_or_section': record['page_or_section'],
+                    'claim_type': record['claim_type'],
+                    'confidence': float(record['confidence']) if record['confidence'] is not None else None,
+                    'review_decision': reviews.get(record['id']),
+                    'source': {
+                        'title': record['source_title'],
+                        'authors': _json_value(record['source_authors']) or [],
+                        'year': record['source_year'],
+                        'doi': record['source_doi'],
+                        'url': record['source_url'],
+                        'abstract': record['source_abstract'],
+                        'source_provider': record['source_provider'],
+                    },
+                })
+            cursor.execute(
+                'SELECT cv.id, cv.claim_text, cv.category, cv.verification_status, cv.confidence, '
+                'cv.rationale, ve.evidence_id FROM claim_verifications cv '
+                'JOIN verification_evidence ve ON ve.verification_id=cv.id '
+                f'WHERE ve.evidence_id IN ({placeholders}) ORDER BY cv.id',
+                ids,
+            )
+            verification_rows = cursor.fetchall()
+            grouped_claims = {}
+            for row in verification_rows:
+                claim = grouped_claims.setdefault(row['id'], {
+                    'id': row['id'],
+                    'claim_text': row['claim_text'],
+                    'category': row['category'],
+                    'verification_status': row['verification_status'],
+                    'confidence': float(row['confidence']) if row['confidence'] is not None else None,
+                    'rationale': row['rationale'],
+                    'supporting_evidence_ids': [],
+                })
+                claim['supporting_evidence_ids'].append(row['evidence_id'])
+            report_claims.extend(grouped_claims.values())
+
+        snapshot = {
+            'id': snapshot['id'],
+            'project_id': snapshot['project_id'],
+            'version': snapshot['version'],
+            'mode': snapshot['mode'],
+            'created_at': _serialize_datetime(snapshot['created_at']),
+            'source_status': _json_value(snapshot['source_status']) or {},
+            'dataset_status': _json_value(snapshot['dataset_status']) or {},
+        }
+        report_data = build_report(project, analysis, snapshot, evidence_records, report_claims)
+    except mysql.connector.Error:
+        logger.exception('Could not load project snapshot for report')
+        demo_snapshot = next(
+            (
+                item for item in reversed(_demo_snapshots)
+                if item.get('project_id') == project_id
+                and (requested_snapshot is None or item.get('id') == int(requested_snapshot))
+            ),
+            None,
+        )
+        if demo_snapshot is None:
+            return _error('database_unavailable', 'Report snapshot could not be loaded', 503)
+        mode = 'demo'
+        snapshot = {
+            'id': demo_snapshot.get('id'),
+            'project_id': project_id,
+            'version': demo_snapshot.get('version'),
+            'mode': demo_snapshot.get('mode', 'demo'),
+            'created_at': demo_snapshot.get('timestamp'),
+            'source_status': demo_snapshot.get('source_status') or {},
+            'dataset_status': demo_snapshot.get('dataset_status') or {},
+        }
+        report_data = build_report(
+            demo_snapshot.get('project') or {},
+            demo_snapshot.get('analysis') or {},
+            snapshot,
+            (demo_snapshot.get('analysis') or {}).get('evidence') or [],
+            demo_snapshot.get('claims'),
+        )
     except Exception:
-        logger.exception('Could not load project for report')
-        project = None
+        logger.exception('Could not assemble project snapshot report')
+        return _error('report_failed', 'The snapshot report could not be generated.', 503)
     finally:
         if cursor:
             cursor.close()
         if connection:
             connection.close()
-    if not project:
-        return jsonify({'error': 'Project not found or database unavailable'}), 404
 
-    buffer = io.BytesIO()
-    pdf = canvas.Canvas(buffer, pagesize=letter)
-    y = 750
-    for line in [
-        'AI-Powered Student Project Research & Innovation Platform',
-        'Project: ' + project['title'],
-        'Description: ' + project['description'],
-        '',
-        'Run analysis to view the complete versioned analysis snapshots.',
-    ]:
-        pdf.drawString(50, y, line[:105])
-        y -= 24
-    pdf.save()
-    buffer.seek(0)
-    response = make_response(buffer.read())
-    response.headers['Content-Type'] = 'application/pdf'
-    response.headers['Content-Disposition'] = f'attachment; filename=project-{project_id}-report.pdf'
+    missing = missing_export_requirements(report_data)
+    if export_format == 'preview':
+        return jsonify({
+            'data': report_data,
+            'export_allowed': not missing,
+            'missing_evidence': missing,
+            'mode': mode,
+        })
+    if missing:
+        return _error(
+            'required_evidence_missing',
+            'Report export is blocked until required project and evidence fields are available.',
+            422,
+            {'missing_evidence': missing},
+        )
+
+    extensions = {
+        'json': ('json', 'application/json; charset=utf-8'),
+        'html': ('html', 'text/html; charset=utf-8'),
+        'pdf': ('pdf', 'application/pdf'),
+        'markdown': ('md', 'text/markdown; charset=utf-8'),
+        'bibtex': ('bib', 'application/x-bibtex; charset=utf-8'),
+        'ris': ('ris', 'application/x-research-info-systems; charset=utf-8'),
+        'zotero': ('json', 'application/vnd.citationstyles.csl+json; charset=utf-8'),
+    }
+    if export_format == 'json':
+        content = json.dumps(report_data, ensure_ascii=False, indent=2)
+    elif export_format == 'html':
+        content = render_html(report_data)
+    elif export_format == 'pdf':
+        content = render_pdf(report_data)
+    elif export_format == 'markdown':
+        content = render_markdown(report_data)
+    elif export_format == 'bibtex':
+        content = render_bibtex(report_data)
+    elif export_format == 'ris':
+        content = render_ris(report_data)
+    else:
+        content = json.dumps(render_zotero(report_data), ensure_ascii=False, indent=2)
+    extension, content_type = extensions[export_format]
+    response = make_response(content)
+    response.headers['Content-Type'] = content_type
+    disposition = 'inline' if export_format == 'html' else 'attachment'
+    response.headers['Content-Disposition'] = (
+        f'{disposition}; filename="project-{project_id}-snapshot-v{report_data["snapshot"].get("version") or 0}-report.{extension}"'
+    )
     return response
 
 
