@@ -36,6 +36,7 @@ from services.evaluation import (
 )
 from services.recommendations import generate_recommendations
 from services.novelty_search import search_novelty_sources
+from services.github_repositories import search_repositories
 from services.paper_review import extract_paper_review
 from services.report_export import (
     build_report,
@@ -213,9 +214,14 @@ def enforce_project_privacy():
         match = re.match(r'^/api/projects/(\d+)(?:/|$)', path)
         if match:
             protected_project_id = match.group(1)
-            if request.method == 'DELETE' or path.endswith('/archive'):
+            if (
+                (request.method == 'DELETE' and '/repository-references' not in path)
+                or path.endswith('/archive')
+            ):
                 role_required = {'owner'}
             elif '/experiment-plans' in path and request.method in {'POST', 'PUT', 'DELETE'}:
+                role_required = {'owner', 'student', 'advisor'}
+            elif '/repository-references' in path and request.method in {'POST', 'DELETE'}:
                 role_required = {'owner', 'student', 'advisor'}
             elif path.endswith('/restore') or (
                 path.endswith('/comments') and request.method == 'POST'
@@ -2572,6 +2578,340 @@ def get_project(project_id):
         return jsonify({'project': project, 'latest_snapshot': latest_snapshot})
     except Exception:
         return _snapshot_error('Could not load project.')
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+def _repository_reference_response(row):
+    repository = _json_value(row['repository_data']) or {}
+    repository.update({
+        'reference_id': row['id'],
+        'project_id': row['project_id'],
+        'saved_at': _serialize_datetime(row['created_at']),
+    })
+    return repository
+
+
+def _validate_repository_reference(value):
+    if not _is_object(value):
+        return None, 'repository must be a JSON object'
+    repository_id = value.get('id')
+    if type(repository_id) is not int or not 1 <= repository_id < 2**63:
+        return None, 'repository.id must be a positive integer'
+    full_name = value.get('full_name')
+    if (
+        not isinstance(full_name, str) or len(full_name) > 200 or
+        not re.fullmatch(
+            r'[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?/'
+            r'[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?',
+            full_name,
+        )
+    ):
+        return None, 'repository.full_name must be a GitHub owner/name'
+    repository_url = f'https://github.com/{full_name}'
+    api_url = f'https://api.github.com/repos/{full_name}'
+    snapshot = {
+        'id': repository_id,
+        'full_name': full_name,
+        'name': full_name.rsplit('/', 1)[-1],
+        'owner': full_name.split('/', 1)[0],
+        'url': repository_url,
+        'source_urls': {
+            'repository': repository_url,
+            'api': api_url,
+            'releases': f'{repository_url}/releases',
+            'issues': f'{repository_url}/issues',
+        },
+    }
+    description = value.get('description')
+    if description is not None and (not isinstance(description, str) or len(description) > 5000):
+        return None, 'repository.description must be a string of 5000 characters or fewer'
+    snapshot['description'] = description
+    for field in ('stars', 'forks'):
+        count = value.get(field, 0)
+        if type(count) is not int or count < 0:
+            return None, f'repository.{field} must be a non-negative integer'
+        snapshot[field] = count
+    language = value.get('language')
+    if language is not None and (not isinstance(language, str) or len(language) > 120):
+        return None, 'repository.language must be a string of 120 characters or fewer'
+    snapshot['language'] = language
+    topics = value.get('topics', [])
+    if (
+        not isinstance(topics, list) or len(topics) > 50 or
+        any(not isinstance(item, str) or len(item) > 120 for item in topics)
+    ):
+        return None, 'repository.topics must be a list of up to 50 strings'
+    snapshot['topics'] = topics
+    license_data = value.get('license', {})
+    if not _is_object(license_data):
+        return None, 'repository.license must be an object'
+    license_snapshot = {}
+    for field in ('name', 'spdx_id', 'risk', 'warning'):
+        item = license_data.get(field)
+        if item is not None and (not isinstance(item, str) or len(item) > 500):
+            return None, f'repository.license.{field} must be a string of 500 characters or fewer'
+        license_snapshot[field] = item
+    snapshot['license'] = license_snapshot
+    license_warning = value.get('license_warning')
+    if license_warning is not None and (not isinstance(license_warning, str) or len(license_warning) > 500):
+        return None, 'repository.license_warning must be a string of 500 characters or fewer'
+    snapshot['license_warning'] = license_warning
+
+    activity = value.get('activity', {})
+    if not _is_object(activity):
+        return None, 'repository.activity must be an object'
+    open_count = activity.get('open_issues_count', 0)
+    if type(open_count) is not int or open_count < 0:
+        return None, 'repository.activity.open_issues_count must be a non-negative integer'
+    archived = activity.get('archived', False)
+    if not isinstance(archived, bool):
+        return None, 'repository.activity.archived must be true or false'
+    snapshot['activity'] = {
+        'created_at': activity.get('created_at') if isinstance(activity.get('created_at'), str) else None,
+        'updated_at': activity.get('updated_at') if isinstance(activity.get('updated_at'), str) else None,
+        'last_push_at': activity.get('last_push_at') if isinstance(activity.get('last_push_at'), str) else None,
+        'archived': archived,
+        'open_issues_count': open_count,
+    }
+    release = value.get('release')
+    if release is not None and not _is_object(release):
+        return None, 'repository.release must be an object or null'
+    if release:
+        for field in ('name', 'tag_name', 'published_at', 'url'):
+            item = release.get(field)
+            if item is not None and (not isinstance(item, str) or len(item) > 1000):
+                return None, f'repository.release.{field} must be a string of 1000 characters or fewer'
+        if not isinstance(release.get('prerelease', False), bool):
+            return None, 'repository.release.prerelease must be true or false'
+        snapshot['release'] = {
+            field: release.get(field)
+            for field in ('name', 'tag_name', 'published_at', 'url', 'prerelease')
+        }
+    else:
+        snapshot['release'] = None
+    issues = value.get('issues', {})
+    if not _is_object(issues):
+        return None, 'repository.issues must be an object'
+    issue_count = issues.get('open_count', 0)
+    if type(issue_count) is not int or issue_count < 0:
+        return None, 'repository.issues.open_count must be a non-negative integer'
+    recent_issues = issues.get('recent', [])
+    if not isinstance(recent_issues, list) or len(recent_issues) > 10:
+        return None, 'repository.issues.recent must be a list of at most 10 issues'
+    normalized_issues = []
+    for issue in recent_issues:
+        if not _is_object(issue):
+            return None, 'repository.issues.recent entries must be objects'
+        normalized_issue = {}
+        for field in ('title', 'url', 'updated_at'):
+            item = issue.get(field)
+            if item is not None and (not isinstance(item, str) or len(item) > 1000):
+                return None, f'repository.issues.recent.{field} must be a string of 1000 characters or fewer'
+            normalized_issue[field] = item
+        comments = issue.get('comments', 0)
+        if type(comments) is not int or comments < 0:
+            return None, 'repository.issues.recent.comments must be a non-negative integer'
+        normalized_issue['comments'] = comments
+        normalized_issues.append(normalized_issue)
+    snapshot['issues'] = {
+        'open_count': issue_count,
+        'recent': normalized_issues,
+    }
+    comparison = value.get('implementation_comparison', {})
+    if not _is_object(comparison):
+        return None, 'repository.implementation_comparison must be an object'
+    score = comparison.get('similarity_score', 0)
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 100:
+        return None, 'repository.implementation_comparison.similarity_score must be from 0 to 100'
+    for field in ('project_technologies', 'repository_stack', 'reused_technologies', 'matching_terms'):
+        values = comparison.get(field, [])
+        if (
+            not isinstance(values, list) or len(values) > 100 or
+            any(not isinstance(item, str) or len(item) > 200 for item in values)
+        ):
+            return None, f'repository.implementation_comparison.{field} must be a list of strings'
+    summary = comparison.get('summary', '')
+    if not isinstance(summary, str) or len(summary) > 1000:
+        return None, 'repository.implementation_comparison.summary must be a string of 1000 characters or fewer'
+    snapshot['implementation_comparison'] = {
+        'project_technologies': comparison.get('project_technologies', []),
+        'repository_stack': comparison.get('repository_stack', []),
+        'reused_technologies': comparison.get('reused_technologies', []),
+        'similarity_score': score,
+        'matching_terms': comparison.get('matching_terms', []),
+        'summary': summary,
+    }
+    risk = value.get('maintenance_risk', {})
+    if not _is_object(risk):
+        return None, 'repository.maintenance_risk must be an object'
+    risk_level = risk.get('level', 'unknown')
+    risk_reasons = risk.get('reasons', [])
+    if not isinstance(risk_level, str) or risk_level not in {'high', 'medium', 'low', 'unknown'}:
+        return None, 'repository.maintenance_risk.level is invalid'
+    if (
+        not isinstance(risk_reasons, list) or len(risk_reasons) > 20 or
+        any(not isinstance(item, str) or len(item) > 500 for item in risk_reasons)
+    ):
+        return None, 'repository.maintenance_risk.reasons must be a list of strings'
+    snapshot['maintenance_risk'] = {
+        'level': risk_level,
+        'reasons': risk_reasons,
+    }
+    metadata_status = value.get('metadata_status', {})
+    if not _is_object(metadata_status) or any(
+        key not in {'release', 'issues'} or not isinstance(item, str) or item not in {
+            'available', 'not_found', 'not_loaded', 'rate_limited', 'unavailable',
+        }
+        for key, item in metadata_status.items()
+    ):
+        return None, 'repository.metadata_status is invalid'
+    snapshot['metadata_status'] = metadata_status
+    try:
+        serialized = _json_text(snapshot)
+    except (TypeError, ValueError):
+        return None, 'repository contains unsupported metadata'
+    if len(serialized) > 50000:
+        return None, 'repository metadata must be 50 KB or smaller'
+    return snapshot, None
+
+
+@app.post('/api/github/repositories/search')
+def github_repository_search():
+    body = request.get_json(silent=True)
+    if not _is_object(body):
+        return _error('validation_error', 'Request body must be a JSON object', 400)
+    title, error = _required_text(body, 'title', 500)
+    if error:
+        return _error('validation_error', error, 400)
+    description = body.get('description', '')
+    domain = body.get('domain', '')
+    technologies = body.get('technologies', [])
+    query = body.get('q')
+    limit = body.get('limit', 5)
+    if not isinstance(description, str) or len(description) > 5000:
+        return _error('validation_error', 'description must be a string of 5000 characters or fewer', 400)
+    if not isinstance(domain, str) or len(domain) > 200:
+        return _error('validation_error', 'domain must be a string of 200 characters or fewer', 400)
+    if (
+        not isinstance(technologies, list) or len(technologies) > 100 or
+        any(not isinstance(item, str) or not item.strip() or len(item) > 120 for item in technologies)
+    ):
+        return _error('validation_error', 'technologies must be a list of up to 100 non-empty strings', 400)
+    if query is not None and (not isinstance(query, str) or len(query) > 220):
+        return _error('validation_error', 'q must be a string of 220 characters or fewer', 400)
+    if type(limit) is not int or not 1 <= limit <= 10:
+        return _error('validation_error', 'limit must be an integer from 1 to 10', 400)
+
+    project = {
+        'title': title,
+        'description': description,
+        'domain': domain.strip(),
+        'technologies': [item.strip() for item in technologies],
+    }
+    result = search_repositories(project, query=query, limit=limit)
+    return jsonify({'data': result})
+
+
+@app.get('/api/projects/<int:project_id>/repository-references')
+def list_repository_references(project_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT id, project_id, repository_data, created_at '
+            'FROM project_repository_references WHERE project_id=%s ORDER BY created_at DESC, id DESC',
+            (project_id,),
+        )
+        references = [_repository_reference_response(row) for row in cursor.fetchall()]
+        return jsonify({'references': references})
+    except mysql.connector.Error:
+        logger.exception('Could not load saved GitHub repositories')
+        return _error('repository_references_unavailable', 'Saved repository references could not be loaded.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.post('/api/projects/<int:project_id>/repository-references')
+def save_repository_reference(project_id):
+    body = request.get_json(silent=True)
+    if not _is_object(body):
+        return _error('validation_error', 'Request body must be a JSON object', 400)
+    repository, error = _validate_repository_reference(body.get('repository'))
+    if error:
+        return _error('validation_error', error, 400)
+
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT id, project_id, repository_data, created_at FROM project_repository_references '
+            'WHERE project_id=%s AND github_repo_id=%s',
+            (project_id, repository['id']),
+        )
+        existing = cursor.fetchone()
+        if existing:
+            return jsonify({'reference': _repository_reference_response(existing), 'saved': True})
+        cursor.execute(
+            'INSERT INTO project_repository_references(project_id, github_repo_id, repository_data, saved_by) '
+            'VALUES(%s, %s, %s, %s)',
+            (
+                project_id,
+                repository['id'],
+                _json_text(repository),
+                getattr(g, 'current_user', {}).get('id'),
+            ),
+        )
+        reference_id = cursor.lastrowid
+        connection.commit()
+        repository.update({
+            'reference_id': reference_id,
+            'project_id': project_id,
+            'saved_at': datetime.now(timezone.utc).isoformat(),
+        })
+        return jsonify({'reference': repository, 'saved': True}), 201
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not save GitHub repository reference')
+        return _error('repository_reference_save_failed', 'Repository reference could not be saved.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.delete('/api/projects/<int:project_id>/repository-references/<int:reference_id>')
+def delete_repository_reference(project_id, reference_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        cursor.execute(
+            'DELETE FROM project_repository_references WHERE id=%s AND project_id=%s',
+            (reference_id, project_id),
+        )
+        if cursor.rowcount == 0:
+            return _error('not_found', 'Saved repository reference not found.', 404)
+        connection.commit()
+        return jsonify({'deleted': True})
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not delete saved GitHub repository reference')
+        return _error('repository_reference_delete_failed', 'Repository reference could not be deleted.', 503)
     finally:
         if cursor:
             cursor.close()

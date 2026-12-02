@@ -21,4 +21,5 @@ class Config:
  PATENT_PROVIDER_NAME=os.getenv('PATENT_PROVIDER_NAME','Configured patent provider')
  PATENT_PROVIDER_URL=os.getenv('PATENT_PROVIDER_URL','')
  PATENT_PROVIDER_API_KEY=os.getenv('PATENT_PROVIDER_API_KEY','')
+ GITHUB_TOKEN=os.getenv('GITHUB_TOKEN','')
  MYSQL={k:os.getenv('MYSQL_'+k,v) for k,v in [('HOST','localhost'),('PORT','3306'),('USER','root'),('PASSWORD',''),('DATABASE','student_research')]}

@@ -572,7 +572,7 @@ function App() {
                 )}
 
                 {tab === 'Existing Projects' && (
-                  <ProjectsTab form={form} />
+                  <ProjectsTab form={form} projectId={projectId} />
                 )}
 
                 {tab === 'Limitations' && (
