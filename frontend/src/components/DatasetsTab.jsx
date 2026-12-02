@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Database, Download, ExternalLink, Heart, LoaderCircle, Search } from 'lucide-react';
+import { apiFetch } from '../lib/api';
 
 const API = import.meta.env.VITE_API_URL || '';
 
@@ -25,7 +26,7 @@ export default function DatasetsTab({ form }) {
     setBusy(true);
     setError('');
     try {
-      const response = await fetch(`${API}/api/datasets/search`, {
+      const response = await apiFetch(`${API}/api/datasets/search`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...formRef.current, q: cleanQuery }),

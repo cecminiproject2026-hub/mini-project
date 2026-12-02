@@ -9,6 +9,7 @@ from services.recommendations import generate_recommendations
 
 class EvidenceLinkedRecommendationTests(unittest.TestCase):
     def setUp(self):
+        app.app.config.update(TESTING=True)
         app._demo_recommendations.clear()
         app._demo_recommendation_decisions.clear()
         app._demo_ids.update({

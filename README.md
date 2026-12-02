@@ -9,7 +9,16 @@ A full-stack starter implementation: React + Vite + Tailwind + Recharts frontend
 4. Frontend: `cd frontend && npm install && npm run dev`.
 5. Open the Vite URL.
 
-During development, Vite proxies `/api` requests to Flask at , avoiding browser cross-origin errors. For a separately hosted frontend, set `VITE_API_URL` in `frontend/.env` to the Flask API origin and configure `CORS_ORIGINS` in `backend/.env`.
+During development, Vite proxies `/api` requests to Flask, avoiding browser cross-origin errors. For a separately hosted frontend, set `VITE_API_URL` in `frontend/.env` to the Flask API origin and configure `CORS_ORIGINS` in `backend/.env`.
+
+## Private projects and collaboration
+- Project access is private and membership-based. Configure an OIDC issuer’s discovery URL, client ID/secret, a strong `SECRET_KEY`, and the registered callback URI (`OIDC_REDIRECT_URI`, default `http://localhost:5000/api/auth/callback`) in `backend/.env`. The provider must return a verified email claim. Without complete OIDC configuration, private project APIs fail closed.
+- Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM`, and `FRONTEND_URL` to email invitations. Use `SMTP_USE_STARTTLS=true` for STARTTLS or `SMTP_USE_SSL=true` for implicit TLS. Invite links are single-use, expire after seven days, and only add the member when they sign in with the invited, verified email. If SMTP is missing, invitation controls remain unavailable.
+- Set `SESSION_COOKIE_SECURE=true` in HTTPS deployments (the example uses `false` for local HTTP only). Cookies are HttpOnly and SameSite=Lax; browser mutations require the session CSRF token. Configure the frontend and API on the same site or use a same-origin reverse proxy for cross-origin cookie support.
+- Roles are `owner`, `advisor`, `student`, and `viewer`. Owners manage invitations, member roles, sharing, and snapshots; students can edit project analysis and submit approvals; advisors review and decide approvals; viewers are read-only. Project lists, reports, and snapshot history are filtered by membership; an unauthorized project is returned as not found.
+- Collaboration supports comments on claims, papers, datasets, and recommendations; resolving/reopening comments; project/item approval decisions; and an activity feed. Sharing controls only allow/disallow invitations: projects are never made public.
+- On an existing database, apply `database/migrations/20261202_collaboration.sql` once before deploying. Legacy project rows have no owner and are deliberately inaccessible until a trusted administrator assigns verified users as owners and inserts matching `project_members` rows. New projects are assigned to their authenticated creator automatically.
+- Useful endpoints include `GET /api/auth/session`, `GET /api/projects/<id>/collaboration`, `POST /api/projects/<id>/invites`, `GET|POST /api/projects/<id>/comments`, `POST /api/projects/<id>/approvals`, and `GET /api/projects/<id>/activity`. All project-specific routes require an authenticated member session.
 
 ## Notes
 - Research records are fetched from public APIs; availability and abstracts vary.

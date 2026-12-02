@@ -13,6 +13,7 @@ from services.evaluation import (
 
 class EvidenceEvaluationTests(unittest.TestCase):
     def setUp(self):
+        app.app.config.update(TESTING=True)
         app._demo_evidence.clear()
         app._demo_verifications.clear()
         app._demo_evidence_reviews.clear()

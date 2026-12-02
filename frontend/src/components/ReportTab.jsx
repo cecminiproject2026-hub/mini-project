@@ -8,6 +8,7 @@ import {
   LoaderCircle,
   X,
 } from 'lucide-react';
+import { apiFetch } from '../lib/api';
 
 const API = import.meta.env.VITE_API_URL || '';
 const EXPORTS = [
@@ -182,7 +183,7 @@ export default function ReportTab({ data, form, projectId, snapshot }) {
       }
       const query = new URLSearchParams({ format: 'preview' });
       if (snapshot?.id) query.set('snapshot_id', snapshot.id);
-      const response = await fetch(`${API}/api/project/report/${projectId}?${query}`);
+      const response = await apiFetch(`${API}/api/project/report/${projectId}?${query}`);
       const payload = await response.json();
       if (!response.ok) {
         throw new Error(payload?.error?.message || payload?.error || 'The snapshot report could not be loaded.');
@@ -202,7 +203,7 @@ export default function ReportTab({ data, form, projectId, snapshot }) {
     try {
       const query = new URLSearchParams({ format });
       if (snapshot?.id) query.set('snapshot_id', snapshot.id);
-      const response = await fetch(`${API}/api/project/report/${projectId}?${query}`);
+      const response = await apiFetch(`${API}/api/project/report/${projectId}?${query}`);
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
         const detail = payload?.error?.details?.missing_evidence;

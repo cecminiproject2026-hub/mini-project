@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Compass, Sparkles, Check, X, ArrowRight } from 'lucide-react';
 import EvidenceBadge from './EvidenceBadge';
+import { apiFetch } from '../lib/api';
 
 const API = import.meta.env.VITE_API_URL || '';
 
@@ -15,7 +16,7 @@ export default function GapsTab({ gaps = [], setTab, snapshotId, onGapReviewed }
     setBusyGap(gap.gap_id);
     setErrors((previous) => ({ ...previous, [gap.gap_id]: '' }));
     try {
-      const response = await fetch(`${API}/api/research/gaps/${gap.gap_id}/review`, {
+      const response = await apiFetch(`${API}/api/research/gaps/${gap.gap_id}/review`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ snapshot_id: snapshotId, decision, reason })

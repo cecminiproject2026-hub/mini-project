@@ -18,9 +18,11 @@ import {
   Layers,
   FlaskConical,
   History,
-  BadgeCheck
+  BadgeCheck,
+  Users
 } from 'lucide-react';
 
+import { apiFetch, setCsrfToken } from './lib/api';
 import './index.css';
 import { PRESET_PROJECTS } from './data/presets';
 import Header from './components/Header';
@@ -38,6 +40,7 @@ import EvaluationTab from './components/EvaluationTab';
 import ReportTab from './components/ReportTab';
 import SnapshotsTab from './components/SnapshotsTab';
 import EvidenceTab from './components/EvidenceTab';
+import CollaborationTab from './components/CollaborationTab';
 
 const API = import.meta.env.VITE_API_URL || '';
 
@@ -67,6 +70,7 @@ function App() {
   const [projectId, setProjectId] = useState(null);
   const [activeSnapshot, setActiveSnapshot] = useState(null);
   const [demoSnapshotMessage, setDemoSnapshotMessage] = useState('');
+  const [auth, setAuth] = useState({ loading: true, user: null, configured: false });
 
   // Sync theme to document
   useEffect(() => {
@@ -82,13 +86,47 @@ function App() {
 
   // Check Flask API health on mount
   useEffect(() => {
-    fetch(`${API}/api/health`)
+    apiFetch(`${API}/api/health`)
       .then((res) => {
         if (res.ok) setApiStatus('online');
         else setApiStatus('offline');
       })
       .catch(() => setApiStatus('offline'));
   }, []);
+
+  useEffect(() => {
+    apiFetch(`${API}/api/auth/session`)
+      .then(async (response) => {
+        const result = await response.json();
+        if (!response.ok) throw new Error(result?.error?.message || 'Authentication status could not be loaded.');
+        setCsrfToken(result.csrf_token);
+        setAuth({
+          loading: false,
+          user: result.user,
+          configured: result.authentication_configured,
+          emailConfigured: result.invitation_email_configured,
+        });
+      })
+      .catch(() => setAuth({ loading: false, user: null, configured: false, error: 'Authentication status is unavailable.' }));
+  }, []);
+
+  useEffect(() => {
+    const inviteToken = new URLSearchParams(window.location.search).get('invite_token');
+    if (inviteToken && !auth.loading) {
+      window.history.replaceState({}, '', `${window.location.pathname}${window.location.hash}`);
+      if (!auth.configured) return;
+      const loginForm = document.createElement('form');
+      loginForm.method = 'POST';
+      loginForm.action = `${API}/api/auth/login`;
+      const tokenInput = document.createElement('input');
+      tokenInput.type = 'hidden';
+      tokenInput.name = 'invite_token';
+      tokenInput.value = inviteToken;
+      loginForm.appendChild(tokenInput);
+      document.body.appendChild(loginForm);
+      loginForm.submit();
+    }
+  }, [auth.configured, auth.loading]);
 
   const toggleTheme = () => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
@@ -101,13 +139,16 @@ function App() {
   const persistDemoSnapshot = async (project, sampleAnalysis) => {
     setDemoSnapshotMessage('Saving demo snapshot...');
     try {
-      const response = await fetch(`${API}/api/project/snapshots`, {
+      const response = await apiFetch(`${API}/api/project/snapshots`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ project, analysis: sampleAnalysis })
       });
       const json = await response.json();
-      if (!response.ok) throw new Error(json.error || 'Demo snapshot could not be saved.');
+      if (!response.ok) {
+        const message = typeof json.error === 'string' ? json.error : json.error?.message;
+        throw new Error(message || 'Demo snapshot could not be saved.');
+      }
       setData(json);
       setProjectId(json.project_id);
       setActiveSnapshot({
@@ -199,13 +240,16 @@ function App() {
     setIsDemoActive(false);
 
     try {
-      const response = await fetch(`${API}/api/project/analyze`, {
+      const response = await apiFetch(`${API}/api/project/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...form, project_id: projectId })
       });
       const json = await response.json();
-      if (!response.ok) throw new Error(json.error || 'Project analysis request failed.');
+      if (!response.ok) {
+        const message = typeof json.error === 'string' ? json.error : json.error?.message;
+        throw new Error(message || 'Project analysis request failed.');
+      }
       setData(json);
       setProjectId(json.project_id);
       setActiveSnapshot({
@@ -222,7 +266,10 @@ function App() {
       setTab('Overview');
       setApiStatus('online');
     } catch (err) {
-      setError(`${err.message} — Check that Flask is running${API ? ` at ${API}` : ' and restart the Vite dev server'}, or use Demo Showcase.`);
+      const message = err.message || '';
+      setError(message.includes('Failed to fetch')
+        ? `${message} — Check that Flask is running${API ? ` at ${API}` : ' and restart the Vite dev server'}.`
+        : message);
       setApiStatus('offline');
     } finally {
       setBusy(false);
@@ -242,7 +289,8 @@ function App() {
     { id: 'Evaluation', label: 'Evaluation', icon: Award, count: null },
     { id: 'Final Report', label: 'Final Report', icon: FileText, count: null },
     { id: 'Evidence', label: 'Evidence', icon: BadgeCheck, count: data?.evidence?.length },
-    { id: 'Snapshots', label: 'Snapshots', icon: History, count: null }
+    { id: 'Snapshots', label: 'Snapshots', icon: History, count: null },
+    ...(auth.user && projectId ? [{ id: 'Collaboration', label: 'Collaboration', icon: Users, count: null }] : [])
   ];
 
   return (
@@ -260,6 +308,43 @@ function App() {
       />
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 flex-1 w-full">
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs dark:border-slate-800 dark:bg-slate-900">
+          <div>
+            <strong className="text-slate-900 dark:text-white">
+              {auth.loading ? 'Checking sign-in…' : auth.user ? `Signed in as ${auth.user.display_name} (${auth.user.email})` : 'Project access requires sign-in'}
+            </strong>
+            {!auth.configured && !auth.loading && (
+              <p className="mt-1 text-amber-700 dark:text-amber-300">
+                {auth.error || 'OIDC is not configured.'} Private projects and collaboration APIs remain locked.
+              </p>
+            )}
+          </div>
+          {auth.user ? (
+            <button
+              type="button"
+              onClick={async () => {
+                await apiFetch(`${API}/api/auth/logout`, { method: 'POST' });
+                setCsrfToken('');
+                setAuth((current) => ({ ...current, user: null }));
+                setProjectId(null);
+                setActiveSnapshot(null);
+                setData(null);
+              }}
+              className="rounded-lg border border-slate-300 px-3 py-2 font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              Sign out
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!auth.configured || auth.loading}
+              onClick={() => window.location.assign(`${API}/api/auth/login`)}
+              className="rounded-lg bg-indigo-600 px-3 py-2 font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Sign in
+            </button>
+          )}
+        </div>
         
         {/* Hero Section */}
         <section className="mb-8 relative overflow-hidden rounded-3xl bg-gradient-to-r from-indigo-900/10 via-cyan-900/10 to-indigo-900/5 dark:from-indigo-950/40 dark:via-cyan-950/30 dark:to-slate-900/40 border border-slate-200/80 dark:border-slate-800 p-6 sm:p-8">
@@ -356,6 +441,12 @@ function App() {
                 projectId={projectId}
                 onProjectChange={handleSelectProject}
                 onRestore={handleRestoreSnapshot}
+              />
+            ) : tab === 'Collaboration' && projectId ? (
+              <CollaborationTab
+                projectId={projectId}
+                user={auth.user}
+                emailConfigured={auth.emailConfigured}
               />
             ) : !data ? (
               <div className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-3xl p-8 sm:p-12 text-center shadow-xs">

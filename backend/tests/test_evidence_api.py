@@ -8,6 +8,7 @@ import app
 
 class EvidenceApiTests(unittest.TestCase):
     def setUp(self):
+        app.app.config.update(TESTING=True)
         app._demo_snapshots.clear()
         app._demo_sources.clear()
         app._demo_evidence.clear()

@@ -11,13 +11,17 @@ import {
   RotateCcw,
   Trash2
 } from 'lucide-react';
+import { apiFetch } from '../lib/api';
 
 const API = import.meta.env.VITE_API_URL || '';
 
 async function requestJson(url, options) {
-  const response = await fetch(url, options);
+  const response = await apiFetch(url, options);
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || 'Snapshot request failed.');
+  if (!response.ok) {
+    const message = typeof result.error === 'string' ? result.error : result.error?.message;
+    throw new Error(message || 'Snapshot request failed.');
+  }
   return result;
 }
 

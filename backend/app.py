@@ -1,10 +1,14 @@
 import json
 import logging
 import re
-from datetime import date, datetime, timezone
+import secrets
+import smtplib
+from datetime import date, datetime, timedelta, timezone
 import hashlib
+from urllib.parse import urlparse
 
-from flask import Flask, jsonify, make_response, request
+from authlib.integrations.flask_client import OAuth
+from flask import Flask, g, jsonify, make_response, redirect, request, session, url_for
 from flask_cors import CORS
 import mysql.connector
 from werkzeug.exceptions import RequestEntityTooLarge
@@ -43,16 +47,284 @@ from services.report_export import (
     render_ris,
     render_zotero,
 )
+from services.collaboration import normalize_email, send_project_invite, token_digest
 
 app = Flask(__name__)
 app.config.from_object(Config)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+)
 app.config['MAX_CONTENT_LENGTH'] = MAX_DOCUMENT_BYTES + 1024 * 1024
-CORS(app, origins=Config.CORS_ORIGINS.split(','))
+CORS(app, origins=Config.CORS_ORIGINS.split(','), supports_credentials=True)
 logger = logging.getLogger(__name__)
+
+oauth = OAuth(app)
+if Config.OIDC_DISCOVERY_URL and Config.OIDC_CLIENT_ID and Config.OIDC_CLIENT_SECRET:
+    oauth.register(
+        name='oidc',
+        client_id=Config.OIDC_CLIENT_ID,
+        client_secret=Config.OIDC_CLIENT_SECRET,
+        server_metadata_url=Config.OIDC_DISCOVERY_URL,
+        client_kwargs={'scope': 'openid email profile'},
+    )
 
 
 def db():
     return mysql.connector.connect(**Config.MYSQL)
+
+
+def _oidc_configured():
+    secret_key = app.config.get('SECRET_KEY', '')
+    discovery = urlparse(Config.OIDC_DISCOVERY_URL)
+    callback = urlparse(Config.OIDC_REDIRECT_URI)
+    local_hosts = {'localhost', '127.0.0.1', '::1'}
+
+    def secure_oidc_url(parsed):
+        return (
+            parsed.scheme == 'https'
+            or (parsed.scheme == 'http' and parsed.hostname in local_hosts)
+        )
+
+    return bool(
+        Config.OIDC_DISCOVERY_URL
+        and Config.OIDC_CLIENT_ID
+        and Config.OIDC_CLIENT_SECRET
+        and Config.OIDC_REDIRECT_URI
+        and secure_oidc_url(discovery)
+        and secure_oidc_url(callback)
+        and len(secret_key) >= 32
+        and secret_key not in {'dev-only-change-me', 'change-me', 'replace-with-at-least-32-random-characters'}
+        and not secret_key.startswith('replace-with-')
+    )
+
+
+def _current_user():
+    user_id = session.get('user_id')
+    if not user_id:
+        return None
+    connection = db()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            'SELECT id, email, display_name FROM users WHERE id=%s',
+            (user_id,),
+        )
+        return cursor.fetchone()
+    finally:
+        cursor.close()
+        connection.close()
+
+
+def _project_membership(project_id, user_id):
+    connection = db()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            'SELECT pm.member_role AS role, p.sharing_enabled FROM projects p '
+            'JOIN project_members pm ON pm.project_id=p.id '
+            'WHERE p.id=%s AND pm.user_id=%s',
+            (project_id, user_id),
+        )
+        return cursor.fetchone()
+    finally:
+        cursor.close()
+        connection.close()
+
+
+def _record_activity(cursor, project_id, actor_id, action, target_type=None, target_key=None, details=None):
+    cursor.execute(
+        'INSERT INTO project_activity(project_id, actor_id, action, target_type, target_key, details) '
+        'VALUES(%s, %s, %s, %s, %s, %s)',
+        (
+            project_id,
+            actor_id,
+            action,
+            target_type,
+            target_key,
+            _json_text(details or {}),
+        ),
+    )
+
+
+def _initialize_project_owner(cursor, project_id):
+    current_user = getattr(g, 'current_user', None)
+    if not current_user:
+        if app.testing:
+            return
+        raise RuntimeError('Authenticated project owner is required.')
+    cursor.execute(
+        'INSERT INTO project_members(project_id, user_id, member_role, added_by) VALUES(%s, %s, %s, %s)',
+        (project_id, current_user['id'], 'owner', current_user['id']),
+    )
+    _record_activity(
+        cursor, project_id, current_user['id'], 'project_created',
+        'project', str(project_id), {},
+    )
+
+
+@app.before_request
+def enforce_project_privacy():
+    if app.testing or request.method == 'OPTIONS':
+        return None
+
+    try:
+        current_user = _current_user()
+    except mysql.connector.Error:
+        logger.exception('Could not validate authenticated user')
+        return _error('authentication_unavailable', 'Authentication could not be verified.', 503)
+    g.current_user = current_user
+
+    path = request.path
+    sensitive_path = (
+        path in {'/api/projects', '/api/project-snapshots', '/api/project/analyze', '/api/project/snapshots'}
+        or path.startswith('/api/projects/')
+        or path.startswith('/api/project/report/')
+        or path.startswith('/api/recommendations/')
+        or ('/api/research/gaps/' in path and path.endswith('/review'))
+    )
+    if sensitive_path and not current_user:
+        return _error('authentication_required', 'Sign in to access project collaboration data.', 401)
+
+    protected_project_id = None
+    role_required = None
+    if path == '/api/projects':
+        protected_project_id = request.args.get('project_id')
+    elif path == '/api/project-snapshots':
+        body = request.get_json(silent=True) or {} if request.method != 'GET' else {}
+        protected_project_id = request.args.get('project_id') or body.get('project_id')
+        if protected_project_id is None:
+            return _error('project_scope_required', 'A project_id is required to access snapshot history.', 400)
+        if request.method != 'GET':
+            role_required = {'owner', 'student'}
+    elif path == '/api/project/analyze':
+        body = request.get_json(silent=True) or {}
+        protected_project_id = body.get('project_id')
+        if protected_project_id is not None:
+            role_required = {'owner', 'student'}
+    elif path == '/api/project/snapshots':
+        role_required = {'owner', 'student'}
+    elif path.startswith('/api/projects/'):
+        match = re.match(r'^/api/projects/(\d+)(?:/|$)', path)
+        if match:
+            protected_project_id = match.group(1)
+            if request.method == 'DELETE' or path.endswith('/archive'):
+                role_required = {'owner'}
+            elif path.endswith('/restore') or (
+                path.endswith('/comments') and request.method == 'POST'
+            ):
+                role_required = {'owner', 'student', 'advisor'}
+    elif path.startswith('/api/project/report/'):
+        match = re.match(r'^/api/project/report/(\d+)$', path)
+        if match:
+            protected_project_id = match.group(1)
+    elif path.startswith('/api/recommendations/'):
+        match = re.match(r'^/api/recommendations/(\d+)/(?:decision|decisions)$', path)
+        if match:
+            connection = None
+            cursor = None
+            try:
+                connection = db()
+                cursor = connection.cursor(dictionary=True)
+                cursor.execute(
+                    'SELECT project_id FROM project_recommendations WHERE id=%s',
+                    (int(match.group(1)),),
+                )
+                recommendation = cursor.fetchone()
+                if recommendation and recommendation.get('project_id') is not None:
+                    protected_project_id = recommendation['project_id']
+                    if request.method == 'POST':
+                        role_required = {'owner', 'student', 'advisor'}
+            except mysql.connector.Error:
+                logger.exception('Could not resolve project recommendation access')
+                return _error('authorization_unavailable', 'Recommendation access could not be checked.', 503)
+            finally:
+                if cursor:
+                    cursor.close()
+                if connection:
+                    connection.close()
+    elif '/api/research/gaps/' in path and path.endswith('/review'):
+        body = request.get_json(silent=True) or {}
+        snapshot_id = body.get('snapshot_id')
+        if not snapshot_id:
+            return _error('validation_error', 'snapshot_id is required for project review.', 400)
+        if request.method == 'POST':
+            role_required = {'owner', 'student', 'advisor'}
+        connection = None
+        cursor = None
+        try:
+            connection = db()
+            cursor = connection.cursor(dictionary=True)
+            cursor.execute(
+                'SELECT project_id FROM project_analysis_snapshots WHERE id=%s',
+                (snapshot_id,),
+            )
+            snapshot_row = cursor.fetchone()
+            protected_project_id = snapshot_row['project_id'] if snapshot_row else -1
+        except mysql.connector.Error:
+            logger.exception('Could not resolve project snapshot for review authorization')
+            return _error('authorization_unavailable', 'Project review access could not be checked.', 503)
+        finally:
+            if cursor:
+                cursor.close()
+            if connection:
+                connection.close()
+
+    needs_auth = (
+        protected_project_id is not None
+        or path in {'/api/projects', '/api/project-snapshots', '/api/project/analyze', '/api/project/snapshots'}
+        or path.startswith('/api/projects/')
+        or path.startswith('/api/project/report/')
+        or path.startswith('/api/recommendations/')
+    )
+    if not needs_auth:
+        return None
+    if not current_user:
+        return _error('authentication_required', 'Sign in to access project collaboration data.', 401)
+    if request.method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
+        csrf_response = _check_csrf()
+        if csrf_response is not None:
+            return csrf_response
+    if protected_project_id is not None:
+        try:
+            project_id = int(protected_project_id)
+        except (TypeError, ValueError):
+            return _error('validation_error', 'project_id must be a positive integer.', 400)
+        try:
+            membership = _project_membership(project_id, current_user['id'])
+        except mysql.connector.Error:
+            logger.exception('Could not verify project membership')
+            return _error('authorization_unavailable', 'Project membership could not be checked.', 503)
+        if not membership:
+            return _error('not_found', 'Project not found.', 404)
+        if role_required and membership['role'] not in role_required:
+            return _error('forbidden', 'Your project role cannot perform this action.', 403)
+        g.project_role = membership['role']
+    return None
+
+
+def _check_csrf():
+    expected = session.get('csrf_token')
+    supplied = request.headers.get('X-CSRF-Token')
+    if not expected or not supplied or not secrets.compare_digest(expected, supplied):
+        return _error('csrf_failed', 'Request security token is missing or invalid.', 403)
+    return None
+
+
+@app.after_request
+def harden_response(response):
+    response.headers.setdefault('Referrer-Policy', 'no-referrer')
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    if (
+        request.path.startswith('/api/auth/')
+        or request.path.startswith('/api/projects')
+        or request.path.startswith('/api/project/')
+        or request.path.startswith('/api/project-snapshots')
+        or request.path.startswith('/api/recommendations/')
+        or ('/api/research/gaps/' in request.path and request.path.endswith('/review'))
+    ):
+        response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 # Demo records are process-local and are used only when the MySQL connection fails.
@@ -688,7 +960,7 @@ def _store_document(data, filename, content_type, source_url=None):
     connection = None
     try:
         connection = db()
-        cursor = connection.cursor()
+        cursor = connection.cursor(dictionary=True)
         cursor.execute(
             'INSERT INTO ingested_documents(filename, source_url, content_type, status) '
             'VALUES(%s, %s, %s, %s)',
@@ -882,6 +1154,188 @@ def health():
     return jsonify({'status': 'ok'})
 
 
+@app.get('/api/auth/session')
+def auth_session():
+    if not session.get('csrf_token'):
+        session['csrf_token'] = secrets.token_urlsafe(32)
+    user = None
+    try:
+        user = _current_user()
+    except mysql.connector.Error:
+        logger.exception('Could not load current user session')
+        return _error('authentication_unavailable', 'Authentication could not be verified.', 503)
+    if session.get('user_id') and user is None:
+        session.clear()
+        session['csrf_token'] = secrets.token_urlsafe(32)
+    return jsonify({
+        'user': user,
+        'csrf_token': session['csrf_token'],
+        'authentication_configured': _oidc_configured(),
+        'invitation_email_configured': bool(Config.SMTP_HOST and Config.SMTP_FROM),
+    })
+
+
+@app.route('/api/auth/login', methods=['GET', 'POST'])
+def auth_login():
+    if not _oidc_configured():
+        return _error('authentication_not_configured', 'OIDC authentication is not configured.', 503)
+    invite_token = request.values.get('invite_token')
+    if invite_token:
+        if len(invite_token) > 256:
+            return _error('invalid_invitation', 'Invitation token is invalid or expired.', 400)
+        connection = None
+        cursor = None
+        try:
+            connection = db()
+            cursor = connection.cursor(dictionary=True)
+            cursor.execute(
+                'SELECT id FROM project_invites WHERE token_hash=%s AND accepted_at IS NULL '
+                'AND revoked_at IS NULL AND expires_at>UTC_TIMESTAMP()',
+                (token_digest(invite_token),),
+            )
+            if not cursor.fetchone():
+                return _error('invalid_invitation', 'Invitation token is invalid or expired.', 400)
+            session['invite_token_hash'] = token_digest(invite_token)
+        except mysql.connector.Error:
+            logger.exception('Could not validate project invitation')
+            return _error('invitation_unavailable', 'Invitation could not be validated.', 503)
+        finally:
+            if cursor:
+                cursor.close()
+            if connection:
+                connection.close()
+
+    return oauth.create_client('oidc').authorize_redirect(Config.OIDC_REDIRECT_URI)
+
+
+@app.get('/api/auth/callback')
+def auth_callback():
+    if not _oidc_configured():
+        return _error('authentication_not_configured', 'OIDC authentication is not configured.', 503)
+    try:
+        client = oauth.create_client('oidc')
+        token = client.authorize_access_token()
+        claims = token.get('userinfo') or client.userinfo()
+    except Exception:
+        logger.exception('OIDC sign-in failed')
+        return _error('authentication_failed', 'Identity provider sign-in failed.', 401)
+
+    if hasattr(claims, 'to_dict'):
+        claims = claims.to_dict()
+    if not isinstance(claims, dict):
+        return _error('authentication_failed', 'Identity provider returned invalid identity claims.', 401)
+    issuer = claims.get('iss') or (client.server_metadata or {}).get('issuer')
+    subject = claims.get('sub')
+    email = normalize_email(claims.get('email'))
+    email_verified = claims.get('email_verified') is True or str(claims.get('email_verified')).lower() == 'true'
+    if (
+        not isinstance(issuer, str) or not issuer.strip() or len(issuer) > 500
+        or not isinstance(subject, str) or not subject or len(subject) > 255
+        or not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email) or len(email) > 320
+        or not email_verified
+    ):
+        return _error('verified_email_required', 'A verified email and OIDC subject are required.', 403)
+
+    display_name = claims.get('name') or claims.get('preferred_username') or email
+    if not isinstance(display_name, str):
+        display_name = email
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT id FROM users WHERE oidc_issuer=%s AND oidc_subject=%s FOR UPDATE',
+            (issuer, subject),
+        )
+        user = cursor.fetchone()
+        if user is None:
+            cursor.execute('SELECT id FROM users WHERE email=%s FOR UPDATE', (email,))
+            existing_email = cursor.fetchone()
+            if existing_email:
+                cursor.execute(
+                    'UPDATE users SET oidc_issuer=%s, oidc_subject=%s, display_name=%s WHERE id=%s',
+                    (issuer, subject, display_name[:255], existing_email['id']),
+                )
+                user = existing_email
+            else:
+                cursor.execute(
+                    'INSERT INTO users(oidc_issuer, oidc_subject, email, display_name) '
+                    'VALUES(%s, %s, %s, %s)',
+                    (issuer, subject, email, display_name[:255]),
+                )
+                user = {'id': cursor.lastrowid}
+        else:
+            cursor.execute(
+                'UPDATE users SET email=%s, display_name=%s WHERE id=%s',
+                (email, display_name[:255], user['id']),
+            )
+
+        invite_hash = session.get('invite_token_hash')
+        if invite_hash:
+            cursor.execute(
+                'SELECT i.id, i.project_id, i.email, i.invite_role AS role, i.invited_by, p.sharing_enabled '
+                'FROM project_invites i JOIN projects p ON p.id=i.project_id '
+                'WHERE i.token_hash=%s AND i.accepted_at IS NULL AND i.revoked_at IS NULL '
+                'AND i.expires_at>UTC_TIMESTAMP() FOR UPDATE',
+                (invite_hash,),
+            )
+            invite = cursor.fetchone()
+            if invite and not invite['sharing_enabled']:
+                connection.rollback()
+                return _error('sharing_disabled', 'The project owner disabled new invitations.', 403)
+            if invite and not invite['sharing_enabled']:
+                connection.rollback()
+                return _error('sharing_disabled', 'The project owner disabled new invitations.', 403)
+            if invite and normalize_email(invite['email']) == email:
+                cursor.execute(
+                    'INSERT INTO project_members(project_id, user_id, member_role, added_by) '
+                    'VALUES(%s, %s, %s, %s) ON DUPLICATE KEY UPDATE '
+                    "member_role=CASE WHEN member_role='owner' THEN member_role "
+                    "WHEN VALUES(member_role)='advisor' THEN 'advisor' ELSE member_role END",
+                    (invite['project_id'], user['id'], invite['role'], invite['invited_by']),
+                )
+                cursor.execute(
+                    'UPDATE project_invites SET accepted_at=UTC_TIMESTAMP() WHERE id=%s',
+                    (invite['id'],),
+                )
+                _record_activity(
+                    cursor, invite['project_id'], user['id'], 'invitation_accepted',
+                    'member', str(user['id']), {'email': email, 'role': invite['role']},
+                )
+            elif invite:
+                connection.rollback()
+                return _error(
+                    'invitation_email_mismatch',
+                    'Sign in using the email address that received this invitation.',
+                    403,
+                )
+        connection.commit()
+        session.clear()
+        session['user_id'] = user['id']
+        session['csrf_token'] = secrets.token_urlsafe(32)
+        return redirect(Config.FRONTEND_URL)
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not persist OIDC user identity')
+        return _error('authentication_unavailable', 'User identity could not be saved.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.post('/api/auth/logout')
+def auth_logout():
+    csrf_response = _check_csrf()
+    if csrf_response is not None:
+        return csrf_response
+    session.clear()
+    return jsonify({'logged_out': True})
+
+
 @app.get('/api/project-snapshots')
 def get_project_snapshots():
     """Returns {data: [{id, project_id, project, analysis, timestamp, version, claims}], mode}."""
@@ -956,6 +1410,12 @@ def create_project_snapshot():
                  json.dumps(claim['supporting_evidence_ids']), claim['confidence'], claim['verification_status']),
             )
             claim['id'] = cursor.lastrowid
+        if payload['project_id'] is not None and getattr(g, 'current_user', None):
+            _record_activity(
+                cursor, payload['project_id'], g.current_user['id'],
+                'legacy_snapshot_created', 'snapshot', str(snapshot_id),
+                {'version': payload['version']},
+            )
         conn.commit()
         cursor.close()
         conn.close()
@@ -1963,9 +2423,10 @@ def decide_recommendation(recommendation_id):
         return jsonify({'data': decision_record, 'mode': 'demo'}), 201
     try:
         connection = db()
-        cursor = connection.cursor()
-        cursor.execute('SELECT id FROM project_recommendations WHERE id=%s', (recommendation,))
-        if cursor.fetchone() is None:
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute('SELECT id, project_id FROM project_recommendations WHERE id=%s', (recommendation,))
+        recommendation_row = cursor.fetchone()
+        if recommendation_row is None:
             cursor.close()
             connection.close()
             return _error('not_found', 'Recommendation not found', 404)
@@ -1974,6 +2435,12 @@ def decide_recommendation(recommendation_id):
             'VALUES(%s, %s, %s)',
             (recommendation, stored_decision, reason),
         )
+        if recommendation_row.get('project_id') and getattr(g, 'current_user', None):
+            _record_activity(
+                cursor, recommendation_row['project_id'], g.current_user['id'],
+                f'recommendation_{stored_decision}', 'recommendation', str(recommendation),
+                {'reason': reason},
+            )
         decision_record = {
             'id': cursor.lastrowid,
             'recommendation_id': recommendation,
@@ -2035,9 +2502,11 @@ def list_projects():
             'SELECT p.id, p.title, p.description, p.domain, p.technologies, p.project_level, '
             'p.created_at, s.id AS latest_snapshot_id, s.version AS latest_snapshot_version, '
             's.mode AS latest_snapshot_mode '
-            'FROM projects p LEFT JOIN project_analysis_snapshots s ON s.project_id=p.id '
+            'FROM projects p JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=%s '
+            'LEFT JOIN project_analysis_snapshots s ON s.project_id=p.id '
             'AND s.version=(SELECT MAX(latest.version) FROM project_analysis_snapshots latest '
-            'WHERE latest.project_id=p.id) ORDER BY p.created_at DESC, p.id DESC'
+            'WHERE latest.project_id=p.id) ORDER BY p.created_at DESC, p.id DESC',
+            (getattr(g, 'current_user', {}).get('id'),),
         )
         projects = []
         for row in cursor.fetchall():
@@ -2186,17 +2655,19 @@ def project_analyze():
         cursor = connection.cursor(dictionary=True)
         if project_id is None:
             cursor.execute(
-                'INSERT INTO projects(title, description, domain, technologies, project_level) '
-                'VALUES(%s, %s, %s, %s, %s)',
+                'INSERT INTO projects(title, description, domain, technologies, project_level, owner_user_id) '
+                'VALUES(%s, %s, %s, %s, %s, %s)',
                 (
                     project_data['title'],
                     project_data['description'],
                     project_data['domain'],
                     _json_text(project_data['technologies']),
                     project_data['project_level'],
+                    getattr(g, 'current_user', {}).get('id'),
                 ),
             )
             project_id = cursor.lastrowid
+            _initialize_project_owner(cursor, project_id)
         else:
             cursor.execute('SELECT id FROM projects WHERE id=%s FOR UPDATE', (project_id,))
             if not cursor.fetchone():
@@ -2240,6 +2711,11 @@ def project_analyze():
             ),
         )
         snapshot_id = cursor.lastrowid
+        if getattr(g, 'current_user', None):
+            _record_activity(
+                cursor, project_id, g.current_user['id'], 'analysis_snapshot_created',
+                'snapshot', str(snapshot_id), {'version': version, 'mode': 'live'},
+            )
         connection.commit()
         analysis.update({
             'snapshot_id': snapshot_id,
@@ -2318,17 +2794,19 @@ def create_demo_snapshot():
         connection = db()
         cursor = connection.cursor(dictionary=True)
         cursor.execute(
-            'INSERT INTO projects(title, description, domain, technologies, project_level) '
-            'VALUES(%s, %s, %s, %s, %s)',
+            'INSERT INTO projects(title, description, domain, technologies, project_level, owner_user_id) '
+            'VALUES(%s, %s, %s, %s, %s, %s)',
             (
                 project_data['title'],
                 project_data['description'],
                 project_data['domain'],
                 _json_text(project_data['technologies']),
                 project_data['project_level'],
+                getattr(g, 'current_user', {}).get('id'),
             ),
         )
         project_id = cursor.lastrowid
+        _initialize_project_owner(cursor, project_id)
         cursor.execute(
             'SELECT COALESCE(MAX(version), 0) + 1 AS next_version '
             'FROM project_analysis_snapshots WHERE project_id=%s',
@@ -2356,6 +2834,11 @@ def create_demo_snapshot():
             ),
         )
         snapshot_id = cursor.lastrowid
+        if getattr(g, 'current_user', None):
+            _record_activity(
+                cursor, project_id, g.current_user['id'], 'analysis_snapshot_created',
+                'snapshot', str(snapshot_id), {'version': version, 'mode': 'demo'},
+            )
         connection.commit()
         analysis.update({'snapshot_id': snapshot_id, 'snapshot_version': version})
         return jsonify(analysis)
@@ -2478,6 +2961,12 @@ def archive_snapshot(project_id, snapshot_id):
         if cursor.rowcount == 0:
             connection.rollback()
             return jsonify({'error': 'Snapshot not found'}), 404
+        if getattr(g, 'current_user', None):
+            _record_activity(
+                cursor, project_id, g.current_user['id'],
+                'snapshot_archived' if data['archived'] else 'snapshot_unarchived',
+                'snapshot', str(snapshot_id), {'archived': data['archived']},
+            )
         connection.commit()
         return jsonify({'archived': data['archived']})
     except Exception:
@@ -2505,6 +2994,11 @@ def delete_snapshot(project_id, snapshot_id):
         if cursor.rowcount == 0:
             connection.rollback()
             return jsonify({'error': 'Snapshot not found'}), 404
+        if getattr(g, 'current_user', None):
+            _record_activity(
+                cursor, project_id, g.current_user['id'], 'snapshot_deleted',
+                'snapshot', str(snapshot_id), {},
+            )
         connection.commit()
         return jsonify({'deleted': True})
     except Exception:
@@ -3092,6 +3586,527 @@ def report(project_id):
         f'{disposition}; filename="project-{project_id}-snapshot-v{report_data["snapshot"].get("version") or 0}-report.{extension}"'
     )
     return response
+
+
+@app.get('/api/projects/<int:project_id>/collaboration')
+def get_collaboration(project_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT pm.id AS membership_id, u.id AS user_id, u.email, u.display_name, '
+            'pm.member_role AS role, pm.created_at FROM project_members pm JOIN users u ON u.id=pm.user_id '
+            "WHERE pm.project_id=%s ORDER BY FIELD(pm.member_role, 'owner', 'advisor', 'student', 'viewer'), u.email",
+            (project_id,),
+        )
+        members = cursor.fetchall()
+        for member in members:
+            member['created_at'] = _serialize_datetime(member['created_at'])
+        cursor.execute(
+            'SELECT id, email, invite_role AS role, expires_at, created_at FROM project_invites '
+            'WHERE project_id=%s AND accepted_at IS NULL AND revoked_at IS NULL '
+            'AND expires_at>UTC_TIMESTAMP() ORDER BY created_at DESC',
+            (project_id,),
+        )
+        invites = cursor.fetchall()
+        for invite in invites:
+            invite['expires_at'] = _serialize_datetime(invite['expires_at'])
+            invite['created_at'] = _serialize_datetime(invite['created_at'])
+        cursor.execute('SELECT sharing_enabled FROM projects WHERE id=%s', (project_id,))
+        project = cursor.fetchone()
+        return jsonify({
+            'members': members,
+            'invites': invites,
+            'sharing_enabled': bool(project['sharing_enabled']),
+            'current_role': getattr(g, 'project_role', None),
+        })
+    except mysql.connector.Error:
+        logger.exception('Could not load project collaboration settings')
+        return _error('collaboration_unavailable', 'Collaboration settings could not be loaded.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.patch('/api/projects/<int:project_id>/collaboration/sharing')
+def update_project_sharing(project_id):
+    if g.project_role != 'owner':
+        return _error('forbidden', 'Only the project owner can change sharing settings.', 403)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or type(body.get('sharing_enabled')) is not bool:
+        return _error('validation_error', 'sharing_enabled must be true or false.', 400)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        cursor.execute(
+            'UPDATE projects SET sharing_enabled=%s WHERE id=%s',
+            (body['sharing_enabled'], project_id),
+        )
+        if not body['sharing_enabled']:
+            cursor.execute(
+                'UPDATE project_invites SET revoked_at=UTC_TIMESTAMP() WHERE project_id=%s '
+                'AND accepted_at IS NULL AND revoked_at IS NULL',
+                (project_id,),
+            )
+        _record_activity(
+            cursor, project_id, g.current_user['id'], 'sharing_updated', 'project',
+            str(project_id), {'sharing_enabled': body['sharing_enabled']},
+        )
+        connection.commit()
+        return jsonify({'sharing_enabled': body['sharing_enabled']})
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not update project sharing settings')
+        return _error('sharing_update_failed', 'Project sharing settings were not changed.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.post('/api/projects/<int:project_id>/invites')
+def create_project_invite(project_id):
+    if g.project_role != 'owner':
+        return _error('forbidden', 'Only the project owner can invite project members.', 403)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return _error('validation_error', 'Request body must be an object.', 400)
+    email = normalize_email(body.get('email'))
+    role = body.get('role')
+    if not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email) or len(email) > 320:
+        return _error('validation_error', 'A valid invitation email is required.', 400)
+    if role not in {'advisor', 'student', 'viewer'}:
+        return _error('validation_error', 'role must be advisor, student, or viewer.', 400)
+    if not (Config.SMTP_HOST and Config.SMTP_FROM):
+        return _error('email_not_configured', 'SMTP email delivery is not configured.', 503)
+
+    raw_token = secrets.token_urlsafe(32)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute('SELECT title, sharing_enabled FROM projects WHERE id=%s FOR UPDATE', (project_id,))
+        project = cursor.fetchone()
+        if not project or not project['sharing_enabled']:
+            connection.rollback()
+            return _error('sharing_disabled', 'Project invitations are disabled.', 409)
+        cursor.execute(
+            'SELECT id, display_name FROM users WHERE id=%s',
+            (g.current_user['id'],),
+        )
+        inviter = cursor.fetchone()
+        cursor.execute(
+            'UPDATE project_invites SET revoked_at=UTC_TIMESTAMP() WHERE project_id=%s '
+            'AND email=%s AND accepted_at IS NULL AND revoked_at IS NULL',
+            (project_id, email),
+        )
+        cursor.execute(
+            'INSERT INTO project_invites(project_id, email, invite_role, token_hash, invited_by, expires_at) '
+            'VALUES(%s, %s, %s, %s, %s, UTC_TIMESTAMP() + INTERVAL 7 DAY)',
+            (project_id, email, role, token_digest(raw_token), g.current_user['id']),
+        )
+        invite_id = cursor.lastrowid
+        _record_activity(
+            cursor, project_id, g.current_user['id'], 'invitation_sent', 'member',
+            email, {'role': role},
+        )
+        send_project_invite(
+            app.config, email, project['title'], inviter['display_name'], role, raw_token,
+        )
+        connection.commit()
+        return jsonify({'id': invite_id, 'email': email, 'role': role, 'expires_in_days': 7}), 201
+    except (OSError, RuntimeError, smtplib.SMTPException) as error:
+        if connection:
+            connection.rollback()
+        logger.exception('Project invitation email could not be delivered')
+        return _error('invitation_delivery_failed', str(error), 503)
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not create project invitation')
+        return _error('invitation_failed', 'Project invitation could not be created.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.delete('/api/projects/<int:project_id>/invites/<int:invite_id>')
+def revoke_project_invite(project_id, invite_id):
+    if g.project_role != 'owner':
+        return _error('forbidden', 'Only the project owner can revoke invitations.', 403)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        cursor.execute(
+            'UPDATE project_invites SET revoked_at=UTC_TIMESTAMP() WHERE id=%s AND project_id=%s '
+            'AND accepted_at IS NULL AND revoked_at IS NULL',
+            (invite_id, project_id),
+        )
+        if cursor.rowcount == 0:
+            connection.rollback()
+            return _error('not_found', 'Invitation not found.', 404)
+        _record_activity(
+            cursor, project_id, g.current_user['id'], 'invitation_revoked',
+            'invitation', str(invite_id), {},
+        )
+        connection.commit()
+        return jsonify({'revoked': True})
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not revoke project invitation')
+        return _error('invitation_revoke_failed', 'Invitation could not be revoked.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.patch('/api/projects/<int:project_id>/members/<int:member_id>')
+def update_project_member(project_id, member_id):
+    if g.project_role != 'owner':
+        return _error('forbidden', 'Only the project owner can change member roles.', 403)
+    body = request.get_json(silent=True)
+    role = body.get('role') if isinstance(body, dict) else None
+    if role not in {'advisor', 'student', 'viewer'}:
+        return _error('validation_error', 'role must be advisor, student, or viewer.', 400)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT user_id, member_role AS role FROM project_members WHERE id=%s AND project_id=%s FOR UPDATE',
+            (member_id, project_id),
+        )
+        member = cursor.fetchone()
+        if not member or member['role'] == 'owner':
+            connection.rollback()
+            return _error('not_found', 'Non-owner project member not found.', 404)
+        cursor.execute('UPDATE project_members SET member_role=%s WHERE id=%s', (role, member_id))
+        _record_activity(
+            cursor, project_id, g.current_user['id'], 'member_role_changed', 'member',
+            str(member['user_id']), {'from': member['role'], 'to': role},
+        )
+        connection.commit()
+        return jsonify({'member_id': member_id, 'role': role})
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not update project member role')
+        return _error('member_update_failed', 'Project member role was not changed.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.delete('/api/projects/<int:project_id>/members/<int:member_id>')
+def remove_project_member(project_id, member_id):
+    if g.project_role != 'owner':
+        return _error('forbidden', 'Only the project owner can remove project members.', 403)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT user_id, member_role AS role FROM project_members WHERE id=%s AND project_id=%s FOR UPDATE',
+            (member_id, project_id),
+        )
+        member = cursor.fetchone()
+        if not member or member['role'] == 'owner':
+            connection.rollback()
+            return _error('not_found', 'Non-owner project member not found.', 404)
+        cursor.execute('DELETE FROM project_members WHERE id=%s', (member_id,))
+        _record_activity(
+            cursor, project_id, g.current_user['id'], 'member_removed', 'member',
+            str(member['user_id']), {},
+        )
+        connection.commit()
+        return jsonify({'removed': True})
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not remove project member')
+        return _error('member_remove_failed', 'Project member was not removed.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.get('/api/projects/<int:project_id>/comments')
+def list_project_comments(project_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        query = (
+            'SELECT c.id, c.target_type, c.target_key, c.body, c.resolved_at, c.created_at, '
+            'c.updated_at, c.author_id, author.display_name AS author_name, '
+            'c.resolved_by, resolver.display_name AS resolver_name '
+            'FROM project_comments c JOIN users author ON author.id=c.author_id '
+            'LEFT JOIN users resolver ON resolver.id=c.resolved_by WHERE c.project_id=%s'
+        )
+        params = [project_id]
+        target_type = request.args.get('target_type')
+        target_key = request.args.get('target_key')
+        resolved = request.args.get('resolved')
+        if target_type in {'claim', 'paper', 'dataset', 'recommendation'}:
+            query += ' AND c.target_type=%s'
+            params.append(target_type)
+        if target_key:
+            query += ' AND c.target_key=%s'
+            params.append(target_key)
+        if resolved == 'false':
+            query += ' AND c.resolved_at IS NULL'
+        elif resolved == 'true':
+            query += ' AND c.resolved_at IS NOT NULL'
+        query += ' ORDER BY c.created_at DESC, c.id DESC LIMIT 300'
+        cursor.execute(query, tuple(params))
+        comments = cursor.fetchall()
+        for comment in comments:
+            comment['resolved'] = comment['resolved_at'] is not None
+            comment['created_at'] = _serialize_datetime(comment['created_at'])
+            comment['updated_at'] = _serialize_datetime(comment['updated_at'])
+            comment['resolved_at'] = _serialize_datetime(comment['resolved_at'])
+        return jsonify({'comments': comments})
+    except mysql.connector.Error:
+        logger.exception('Could not load project comments')
+        return _error('comments_unavailable', 'Project comments could not be loaded.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.post('/api/projects/<int:project_id>/comments')
+def create_project_comment(project_id):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return _error('validation_error', 'Request body must be an object.', 400)
+    target_type = body.get('target_type')
+    target_key, error = _required_text(body, 'target_key', 500)
+    if error or target_type not in {'claim', 'paper', 'dataset', 'recommendation'}:
+        return _error('validation_error', error or 'Invalid comment target_type.', 400)
+    content, error = _required_text(body, 'body', 4000)
+    if error:
+        return _error('validation_error', error, 400)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        cursor.execute(
+            'INSERT INTO project_comments(project_id, author_id, target_type, target_key, body) '
+            'VALUES(%s, %s, %s, %s, %s)',
+            (project_id, g.current_user['id'], target_type, target_key, content),
+        )
+        comment_id = cursor.lastrowid
+        _record_activity(
+            cursor, project_id, g.current_user['id'], 'comment_created',
+            target_type, target_key, {'comment_id': comment_id},
+        )
+        connection.commit()
+        return jsonify({'id': comment_id, 'target_type': target_type, 'target_key': target_key, 'body': content}), 201
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not create project comment')
+        return _error('comment_create_failed', 'Project comment could not be saved.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.post('/api/projects/<int:project_id>/comments/<int:comment_id>/resolve')
+def resolve_project_comment(project_id, comment_id):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or type(body.get('resolved')) is not bool:
+        return _error('validation_error', 'resolved must be true or false.', 400)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT author_id, target_type, target_key, resolved_at FROM project_comments '
+            'WHERE id=%s AND project_id=%s FOR UPDATE',
+            (comment_id, project_id),
+        )
+        comment = cursor.fetchone()
+        if not comment:
+            connection.rollback()
+            return _error('not_found', 'Comment not found.', 404)
+        if (
+            g.project_role == 'viewer'
+            or (g.project_role == 'student' and comment['author_id'] != g.current_user['id'])
+        ):
+            connection.rollback()
+            return _error('forbidden', 'You cannot resolve this comment.', 403)
+        if body['resolved']:
+            cursor.execute(
+                'UPDATE project_comments SET resolved_at=UTC_TIMESTAMP(), resolved_by=%s WHERE id=%s',
+                (g.current_user['id'], comment_id),
+            )
+        else:
+            cursor.execute(
+                'UPDATE project_comments SET resolved_at=NULL, resolved_by=NULL WHERE id=%s',
+                (comment_id,),
+            )
+        _record_activity(
+            cursor, project_id, g.current_user['id'],
+            'comment_resolved' if body['resolved'] else 'comment_reopened',
+            comment['target_type'], comment['target_key'], {'comment_id': comment_id},
+        )
+        connection.commit()
+        return jsonify({'id': comment_id, 'resolved': body['resolved']})
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not update comment resolution')
+        return _error('comment_update_failed', 'Comment state was not changed.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.get('/api/projects/<int:project_id>/approvals')
+def list_project_approvals(project_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT a.id, a.target_type, a.target_key, a.decision, a.reason, a.actor_id, '
+            'u.display_name AS actor_name, a.created_at FROM project_approvals a '
+            'JOIN users u ON u.id=a.actor_id WHERE a.project_id=%s '
+            'ORDER BY a.created_at DESC, a.id DESC LIMIT 200',
+            (project_id,),
+        )
+        approvals = cursor.fetchall()
+        for approval in approvals:
+            approval['created_at'] = _serialize_datetime(approval['created_at'])
+        return jsonify({'approvals': approvals})
+    except mysql.connector.Error:
+        logger.exception('Could not load project approvals')
+        return _error('approvals_unavailable', 'Project approvals could not be loaded.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.post('/api/projects/<int:project_id>/approvals')
+def create_project_approval(project_id):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return _error('validation_error', 'Request body must be an object.', 400)
+    target_type = body.get('target_type', 'project')
+    target_key = body.get('target_key') or ''
+    decision = body.get('decision')
+    reason = body.get('reason') or ''
+    if target_type not in {'project', 'claim', 'paper', 'dataset', 'recommendation'}:
+        return _error('validation_error', 'Invalid approval target_type.', 400)
+    if not isinstance(target_key, str) or len(target_key) > 500:
+        return _error('validation_error', 'target_key must be 500 characters or fewer.', 400)
+    if decision not in {'submitted', 'approved', 'rejected'}:
+        return _error('validation_error', 'decision must be submitted, approved, or rejected.', 400)
+    if not isinstance(reason, str) or len(reason) > 4000:
+        return _error('validation_error', 'reason must be 4000 characters or fewer.', 400)
+    if decision == 'submitted' and g.project_role not in {'owner', 'student'}:
+        return _error('forbidden', 'Only project students or owners can submit work for approval.', 403)
+    if decision in {'approved', 'rejected'} and g.project_role not in {'owner', 'advisor'}:
+        return _error('forbidden', 'Only advisors or the project owner can decide approvals.', 403)
+
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        cursor.execute(
+            'INSERT INTO project_approvals(project_id, target_type, target_key, decision, reason, actor_id) '
+            'VALUES(%s, %s, %s, %s, %s, %s)',
+            (project_id, target_type, target_key, decision, reason.strip(), g.current_user['id']),
+        )
+        approval_id = cursor.lastrowid
+        _record_activity(
+            cursor, project_id, g.current_user['id'], f'approval_{decision}',
+            target_type, target_key, {'approval_id': approval_id, 'reason': reason.strip()},
+        )
+        connection.commit()
+        return jsonify({
+            'id': approval_id, 'target_type': target_type,
+            'target_key': target_key, 'decision': decision, 'reason': reason.strip(),
+        }), 201
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not record project approval')
+        return _error('approval_create_failed', 'Approval decision could not be saved.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.get('/api/projects/<int:project_id>/activity')
+def list_project_activity(project_id):
+    try:
+        limit = min(max(int(request.args.get('limit', '50')), 1), 100)
+    except ValueError:
+        return _error('validation_error', 'limit must be an integer from 1 to 100.', 400)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT a.id, a.action, a.target_type, a.target_key, a.details, a.created_at, '
+            'a.actor_id, u.display_name AS actor_name FROM project_activity a '
+            'LEFT JOIN users u ON u.id=a.actor_id WHERE a.project_id=%s '
+            'ORDER BY a.created_at DESC, a.id DESC LIMIT %s',
+            (project_id, limit),
+        )
+        activity = cursor.fetchall()
+        for item in activity:
+            item['details'] = _json_value(item['details']) or {}
+            item['created_at'] = _serialize_datetime(item['created_at'])
+        return jsonify({'activity': activity})
+    except mysql.connector.Error:
+        logger.exception('Could not load project activity history')
+        return _error('activity_unavailable', 'Project activity history could not be loaded.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
 
 
 if __name__ == '__main__':

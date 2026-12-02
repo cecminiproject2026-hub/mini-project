@@ -9,11 +9,12 @@ import {
   Search
 } from 'lucide-react';
 import EvidenceBadge from './EvidenceBadge';
+import { apiFetch } from '../lib/api';
 
 const API = import.meta.env.VITE_API_URL || '';
 
 async function requestJson(url, options) {
-  const response = await fetch(url, options);
+  const response = await apiFetch(url, options);
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || result.message || 'Evidence request failed.');
   return result;
