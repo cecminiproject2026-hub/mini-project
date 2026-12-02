@@ -50,6 +50,7 @@ from services.report_export import (
 )
 from services.collaboration import normalize_email, send_project_invite, token_digest
 from services.experiment_plans import (
+    build_milestone_roadmap,
     decode_plan_data,
     render_experiment_plan_markdown,
     validate_experiment_plan,
@@ -2927,6 +2928,67 @@ def _experiment_plan_response(row):
         'created_at': _serialize_datetime(row['created_at']),
         'updated_at': _serialize_datetime(row['updated_at']),
     }
+
+
+@app.post('/api/projects/<int:project_id>/experiment-plans/template')
+def create_experiment_plan_template(project_id):
+    body = request.get_json(silent=True)
+    if not _is_object(body) or not _is_object(body.get('project')):
+        return _error('validation_error', 'project must be a JSON object', 400)
+    project_data = body['project']
+    title, error = _required_text(project_data, 'title', 500)
+    if error:
+        return _error('validation_error', error, 400)
+    project_level = project_data.get('project_level') or 'Major Project'
+    if not isinstance(project_level, str) or len(project_level) > 80:
+        return _error('validation_error', 'project_level must be a string of 80 characters or fewer', 400)
+    technologies = project_data.get('technologies', [])
+    if (
+        not isinstance(technologies, list) or len(technologies) > 100 or
+        any(not isinstance(item, str) or not item.strip() or len(item) > 120 for item in technologies)
+    ):
+        return _error('validation_error', 'technologies must be a list of up to 100 non-empty strings', 400)
+    recommendations = body.get('recommendations', [])
+    if not isinstance(recommendations, list) or len(recommendations) > 50:
+        return _error('validation_error', 'recommendations must be a list of at most 50 items', 400)
+    normalized_recommendations = []
+    for index, recommendation in enumerate(recommendations):
+        if not _is_object(recommendation):
+            return _error('validation_error', f'recommendations[{index}] must be an object', 400)
+        recommendation_id = (
+            recommendation.get('id')
+            if recommendation.get('id') is not None
+            else recommendation.get('feature')
+        )
+        if (
+            not isinstance(recommendation_id, (int, str)) or
+            isinstance(recommendation_id, bool) or not str(recommendation_id).strip()
+        ):
+            return _error('validation_error', f'recommendations[{index}].id is invalid', 400)
+        feature, error = _required_text(recommendation, 'feature', 500)
+        if error:
+            return _error('validation_error', f'recommendations[{index}].{error}', 400)
+        evidence_ids = recommendation.get('supporting_evidence_ids', [])
+        if (
+            not isinstance(evidence_ids, list) or len(evidence_ids) > 200 or
+            any(type(evidence_id) is not int or evidence_id < 1 for evidence_id in evidence_ids)
+        ):
+            return _error(
+                'validation_error',
+                f'recommendations[{index}].supporting_evidence_ids must contain positive integer IDs',
+                400,
+            )
+        normalized_recommendations.append({
+            'id': str(recommendation_id),
+            'feature': feature,
+            'supporting_evidence_ids': list(dict.fromkeys(evidence_ids)),
+        })
+    roadmap = build_milestone_roadmap({
+        'title': title,
+        'project_level': project_level.strip(),
+        'technologies': [technology.strip() for technology in technologies],
+    }, normalized_recommendations)
+    return jsonify({'roadmap': roadmap})
 
 
 @app.get('/api/projects/<int:project_id>/experiment-plans')

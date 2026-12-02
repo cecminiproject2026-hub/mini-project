@@ -291,7 +291,7 @@ function App() {
     { id: 'Final Report', label: 'Final Report', icon: FileText, count: null },
     { id: 'Evidence', label: 'Evidence', icon: BadgeCheck, count: data?.evidence?.length },
     { id: 'Snapshots', label: 'Snapshots', icon: History, count: null },
-    ...(projectId ? [{ id: 'Experiment Plan', label: 'Experiment Plan', icon: FlaskConical, count: null }] : []),
+    ...(projectId ? [{ id: 'Experiment Plan', label: 'Project Roadmap', icon: FlaskConical, count: null }] : []),
     ...(auth.user && projectId ? [{ id: 'Collaboration', label: 'Collaboration', icon: Users, count: null }] : [])
   ];
 
