@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { 
   LayoutDashboard, 
+  Activity,
   BookOpen, 
   Database,
   FileSpreadsheet, 
@@ -46,6 +47,7 @@ import CollaborationTab from './components/CollaborationTab';
 import ExperimentPlanTab from './components/ExperimentPlanTab';
 import HardwareEstimatorTab from './components/HardwareEstimatorTab';
 import ProjectAlertsTab from './components/ProjectAlertsTab';
+import ProjectFeedbackTab from './components/ProjectFeedbackTab';
 
 const API = import.meta.env.VITE_API_URL || '';
 
@@ -237,6 +239,28 @@ function App() {
     setActiveSnapshot(null);
   };
 
+  const handleProjectFeedback = async (itemType, item, decision, reason) => {
+    if (!projectId || !auth.user) {
+      throw new Error('Sign in and open a saved project before submitting feedback.');
+    }
+    const response = await apiFetch(`${API}/api/projects/${projectId}/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        item_type: itemType,
+        item,
+        decision,
+        reason,
+      }),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      const message = typeof result.error === 'string' ? result.error : result.error?.message;
+      throw new Error(message || 'Ranking feedback could not be saved.');
+    }
+    return result.feedback;
+  };
+
   // Analyze via Flask backend
   const handleRunAnalysis = async (e) => {
     if (e && e.preventDefault) e.preventDefault();
@@ -295,6 +319,7 @@ function App() {
     { id: 'Final Report', label: 'Final Report', icon: FileText, count: null },
     { id: 'Evidence', label: 'Evidence', icon: BadgeCheck, count: data?.evidence?.length },
     { id: 'Snapshots', label: 'Snapshots', icon: History, count: null },
+    ...(projectId ? [{ id: 'Project Feedback', label: 'Feedback', icon: Activity, count: null }] : []),
     ...(projectId ? [{ id: 'Experiment Plan', label: 'Project Roadmap', icon: FlaskConical, count: null }] : []),
     ...(projectId ? [{ id: 'Hardware Estimator', label: 'Hardware & Cost', icon: Cpu, count: null }] : []),
     ...(projectId ? [{ id: 'Project Alerts', label: 'Alerts', icon: Bell, count: null }] : []),
@@ -448,6 +473,8 @@ function App() {
               <HardwareEstimatorTab projectId={projectId} />
             ) : tab === 'Project Alerts' && projectId ? (
               <ProjectAlertsTab key={projectId} projectId={projectId} project={form} />
+            ) : tab === 'Project Feedback' && projectId ? (
+              <ProjectFeedbackTab key={projectId} projectId={projectId} user={auth.user} />
             ) : tab === 'Evidence' ? (
               <EvidenceTab providerStatus={data?.api_status || {}} />
             ) : tab === 'Snapshots' ? (
@@ -552,6 +579,15 @@ function App() {
                   </div>
                 )}
 
+                {data?.personalized_ranking_status?.message && (
+                  <div
+                    role="status"
+                    className={`no-print rounded-xl border p-3 text-xs ${data.personalized_ranking_status.status === 'unavailable' ? 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200' : 'border-indigo-200 bg-indigo-50 text-indigo-900 dark:border-indigo-900 dark:bg-indigo-950/30 dark:text-indigo-200'}`}
+                  >
+                    <strong>Personalized ranking:</strong> {data.personalized_ranking_status.message}
+                  </div>
+                )}
+
                 {!isDemoActive && (
                   <div className="no-print flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200">
                     <span><strong>LIVE ANALYSIS</strong> · Saved snapshot {activeSnapshot?.version ? `v${activeSnapshot.version}` : ''}</span>
@@ -570,11 +606,20 @@ function App() {
                 )}
 
                 {tab === 'Research Papers' && (
-                  <PapersTab papers={data.papers} />
+                  <PapersTab
+                    papers={data.papers}
+                    feedbackEnabled={!!(projectId && auth.user)}
+                    onFeedback={handleProjectFeedback}
+                  />
                 )}
 
                 {tab === 'Datasets' && (
-                  <DatasetsTab form={form} />
+                  <DatasetsTab
+                    form={form}
+                    projectId={projectId}
+                    feedbackEnabled={!!(projectId && auth.user)}
+                    onFeedback={handleProjectFeedback}
+                  />
                 )}
 
                 {tab === 'Paper Comparison' && (
@@ -606,7 +651,11 @@ function App() {
                 )}
 
                 {tab === 'Innovation' && (
-                  <InnovationsTab innovations={data.innovations} />
+                  <InnovationsTab
+                    innovations={data.innovations}
+                    feedbackEnabled={!!(projectId && auth.user)}
+                    onFeedback={handleProjectFeedback}
+                  />
                 )}
 
                 {tab === 'Evaluation' && (

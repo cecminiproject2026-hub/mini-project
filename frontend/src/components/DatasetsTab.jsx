@@ -1,15 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Database, Download, ExternalLink, Heart, LoaderCircle, Search } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import ItemFeedbackControls from './ItemFeedbackControls';
 
 const API = import.meta.env.VITE_API_URL || '';
 
-export default function DatasetsTab({ form }) {
+export default function DatasetsTab({ form, projectId, feedbackEnabled = false, onFeedback }) {
   const [query, setQuery] = useState(form.title.trim());
   const [datasets, setDatasets] = useState([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [searched, setSearched] = useState(false);
+  const [rankingStatus, setRankingStatus] = useState(null);
   const latestSearch = useRef(0);
   const formRef = useRef(form);
   formRef.current = form;
@@ -19,17 +21,23 @@ export default function DatasetsTab({ form }) {
     if (!cleanQuery) {
       setError('Enter a topic to search for datasets.');
       setDatasets([]);
+      setRankingStatus(null);
       setSearched(true);
       return;
     }
 
     setBusy(true);
     setError('');
+    setRankingStatus(null);
     try {
       const response = await apiFetch(`${API}/api/datasets/search`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...formRef.current, q: cleanQuery }),
+        body: JSON.stringify({
+          ...formRef.current,
+          q: cleanQuery,
+          project_id: feedbackEnabled ? projectId : null,
+        }),
       });
       const result = await response.json();
       if (!response.ok) {
@@ -38,16 +46,18 @@ export default function DatasetsTab({ form }) {
       }
       if (requestId !== latestSearch.current) return;
       setDatasets(result.datasets || []);
+      setRankingStatus(result.personalized_ranking_status || null);
       setSearched(true);
     } catch (err) {
       if (requestId !== latestSearch.current) return;
       setError(`${err.message} Check that Flask is running${API ? ` at ${API}` : ' and restart the Vite dev server'}; the dataset model may also need to download on its first use.`);
       setDatasets([]);
+      setRankingStatus(null);
       setSearched(true);
     } finally {
       if (requestId === latestSearch.current) setBusy(false);
     }
-  }, []);
+  }, [feedbackEnabled, projectId]);
 
   useEffect(() => {
     const projectQuery = form.title.trim();
@@ -105,6 +115,12 @@ export default function DatasetsTab({ form }) {
         <div role="alert" className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
           {error}
         </div>
+      )}
+
+      {rankingStatus?.message && !error && (
+        <p role="status" className="rounded-lg border border-indigo-100 bg-indigo-50 p-3 text-[11px] text-indigo-800 dark:border-indigo-900 dark:bg-indigo-950/30 dark:text-indigo-200">
+          <strong>Personalized ranking:</strong> {rankingStatus.message}
+        </p>
       )}
 
       {!busy && searched && !error && datasets.length === 0 && (
@@ -178,6 +194,12 @@ export default function DatasetsTab({ form }) {
                 ))}
               </div>
             )}
+            <ItemFeedbackControls
+              item={dataset}
+              itemType="dataset"
+              enabled={feedbackEnabled}
+              onSubmit={onFeedback}
+            />
           </article>
         ))}
       </div>

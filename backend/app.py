@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 import re
@@ -63,6 +64,11 @@ from services.alert_subscriptions import (
     alert_provider_options,
     process_alert,
     validate_alert_input,
+)
+from services.project_feedback import (
+    load_preferences,
+    prepare_feedback,
+    rank_items,
 )
 
 app = Flask(__name__)
@@ -192,11 +198,18 @@ def enforce_project_privacy():
     g.current_user = current_user
 
     path = request.path
+    dataset_project_id = None
+    if path == '/api/datasets/search':
+        dataset_body = request.get_json(silent=True) or {} if request.method == 'POST' else request.args
+        if isinstance(dataset_body, dict) or hasattr(dataset_body, 'get'):
+            dataset_project_id = dataset_body.get('project_id')
     sensitive_path = (
         path in {'/api/projects', '/api/project-snapshots', '/api/project/analyze', '/api/project/snapshots'}
         or path.startswith('/api/projects/')
+        or path.startswith('/api/me/feedback')
         or path.startswith('/api/project/report/')
         or path.startswith('/api/recommendations/')
+        or (path == '/api/datasets/search' and dataset_project_id is not None)
         or ('/api/research/gaps/' in path and path.endswith('/review'))
     )
     if sensitive_path and not current_user:
@@ -231,7 +244,11 @@ def enforce_project_privacy():
             elif '/alerts' in path and request.method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
                 role_required = {'owner', 'student', 'advisor'}
             elif (
-                (request.method == 'DELETE' and '/repository-references' not in path)
+                (
+                    request.method == 'DELETE'
+                    and '/repository-references' not in path
+                    and '/feedback' not in path
+                )
                 or path.endswith('/archive')
             ):
                 role_required = {'owner'}
@@ -243,6 +260,8 @@ def enforce_project_privacy():
                 path.endswith('/comments') and request.method == 'POST'
             ):
                 role_required = {'owner', 'student', 'advisor'}
+    elif path == '/api/datasets/search':
+        protected_project_id = dataset_project_id
     elif path.startswith('/api/project/report/'):
         match = re.match(r'^/api/project/report/(\d+)$', path)
         if match:
@@ -303,6 +322,7 @@ def enforce_project_privacy():
         protected_project_id is not None
         or path in {'/api/projects', '/api/project-snapshots', '/api/project/analyze', '/api/project/snapshots'}
         or path.startswith('/api/projects/')
+        or path.startswith('/api/me/feedback')
         or path.startswith('/api/project/report/')
         or path.startswith('/api/recommendations/')
     )
@@ -347,9 +367,11 @@ def harden_response(response):
     if (
         request.path.startswith('/api/auth/')
         or request.path.startswith('/api/projects')
+        or request.path.startswith('/api/me/feedback')
         or request.path.startswith('/api/project/')
         or request.path.startswith('/api/project-snapshots')
         or request.path.startswith('/api/recommendations/')
+        or request.path == '/api/datasets/search'
         or ('/api/research/gaps/' in request.path and request.path.endswith('/review'))
     ):
         response.headers['Cache-Control'] = 'no-store'
@@ -2935,6 +2957,208 @@ def delete_repository_reference(project_id, reference_id):
             connection.close()
 
 
+def _feedback_actor_id():
+    current_user = getattr(g, 'current_user', None)
+    return current_user.get('id') if isinstance(current_user, dict) else None
+
+
+@app.get('/api/projects/<int:project_id>/feedback')
+def get_project_feedback(project_id):
+    user_id = _feedback_actor_id()
+    if user_id is None:
+        return _error('authentication_required', 'Sign in to view your feedback history.', 401)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT item_type, decision, COUNT(*) AS total '
+            'FROM project_feedback_history WHERE project_id=%s AND user_id=%s '
+            'GROUP BY item_type, decision',
+            (project_id, user_id),
+        )
+        summary = {
+            'total': 0,
+            'accepted': 0,
+            'rejected': 0,
+            'by_type': {
+                item_type: {'accepted': 0, 'rejected': 0}
+                for item_type in ('paper', 'dataset', 'innovation')
+            },
+        }
+        for row in cursor.fetchall():
+            count = int(row['total'])
+            summary['total'] += count
+            summary[row['decision']] += count
+            summary['by_type'][row['item_type']][row['decision']] = count
+        cursor.execute(
+            'SELECT COUNT(*) AS total FROM project_feedback_preferences WHERE user_id=%s',
+            (user_id,),
+        )
+        summary['active_preferences'] = int(cursor.fetchone()['total'])
+        cursor.execute(
+            'SELECT id, item_type, item_title, source_url, decision, reason, created_at '
+            'FROM project_feedback_history WHERE project_id=%s AND user_id=%s '
+            'ORDER BY created_at DESC, id DESC LIMIT 100',
+            (project_id, user_id),
+        )
+        history = [{
+            **row,
+            'created_at': _serialize_datetime(row['created_at']),
+        } for row in cursor.fetchall()]
+        return jsonify({'project_id': project_id, 'summary': summary, 'history': history})
+    except mysql.connector.Error:
+        logger.exception('Could not load project feedback history')
+        return _error('feedback_unavailable', 'Feedback history could not be loaded.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.post('/api/projects/<int:project_id>/feedback')
+def create_project_feedback(project_id):
+    user_id = _feedback_actor_id()
+    if user_id is None:
+        return _error('authentication_required', 'Sign in to save ranking feedback.', 401)
+    body = request.get_json(silent=True)
+    if not _is_object(body):
+        return _error('validation_error', 'Request body must be a JSON object.', 400)
+    try:
+        feedback = prepare_feedback(
+            body.get('item_type'),
+            body.get('item'),
+            body.get('decision'),
+            body.get('reason', ''),
+        )
+    except ValueError as error:
+        return _error('validation_error', str(error), 400)
+
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'INSERT INTO project_feedback_history '
+            '(project_id, user_id, item_type, item_key, item_title, source_url, item_snapshot, decision, reason) '
+            'VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s)',
+            (
+                project_id,
+                user_id,
+                feedback['item_type'],
+                feedback['item_key'],
+                feedback['item_title'],
+                feedback['source_url'],
+                _json_text(feedback['item_snapshot']),
+                feedback['decision'],
+                feedback['reason'],
+            ),
+        )
+        history_id = cursor.lastrowid
+        cursor.execute(
+            'INSERT INTO project_feedback_preferences '
+            '(user_id, item_type, item_key, item_title, decision, preference_terms) '
+            'VALUES(%s, %s, %s, %s, %s, %s) '
+            'ON DUPLICATE KEY UPDATE item_title=VALUES(item_title), decision=VALUES(decision), '
+            'preference_terms=VALUES(preference_terms), updated_at=UTC_TIMESTAMP()',
+            (
+                user_id,
+                feedback['item_type'],
+                feedback['item_key'],
+                feedback['item_title'],
+                feedback['decision'],
+                _json_text(feedback['preference_terms']),
+            ),
+        )
+        connection.commit()
+        return jsonify({
+            'feedback': {
+                'id': history_id,
+                'item_type': feedback['item_type'],
+                'item_key': feedback['item_key'],
+                'item_title': feedback['item_title'],
+                'decision': feedback['decision'],
+                'reason': feedback['reason'],
+                'created_at': datetime.now(timezone.utc).isoformat(),
+            },
+            'message': 'Feedback saved for future project rankings. Existing evidence and results remain visible.',
+        }), 201
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not save project ranking feedback')
+        return _error('feedback_save_failed', 'Ranking feedback could not be saved.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.delete('/api/me/feedback/preferences')
+def reset_user_feedback_preferences():
+    user_id = _feedback_actor_id()
+    if user_id is None:
+        return _error('authentication_required', 'Sign in to reset your ranking preferences.', 401)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        cursor.execute('DELETE FROM project_feedback_preferences WHERE user_id=%s', (user_id,))
+        deleted = cursor.rowcount
+        connection.commit()
+        return jsonify({
+            'deleted_preferences': deleted,
+            'message': 'Your ranking preferences across projects were reset; feedback history was retained.',
+        })
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not reset project ranking preferences')
+        return _error('feedback_reset_failed', 'Ranking preferences could not be reset.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.delete('/api/me/feedback')
+def delete_user_feedback():
+    user_id = _feedback_actor_id()
+    if user_id is None:
+        return _error('authentication_required', 'Sign in to delete your project feedback.', 401)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        cursor.execute('DELETE FROM project_feedback_preferences WHERE user_id=%s', (user_id,))
+        deleted_preferences = cursor.rowcount
+        cursor.execute('DELETE FROM project_feedback_history WHERE user_id=%s', (user_id,))
+        deleted_history = cursor.rowcount
+        connection.commit()
+        return jsonify({
+            'deleted_history': deleted_history,
+            'deleted_preferences': deleted_preferences,
+            'message': 'Your feedback history and ranking preferences across projects were deleted.',
+        })
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not delete project feedback')
+        return _error('feedback_delete_failed', 'Project feedback could not be deleted.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
 def _experiment_plan_response(row):
     return {
         'id': row['id'],
@@ -3725,6 +3949,11 @@ def project_analyze():
     source_status = _source_status(analysis)
     dataset_status = _dataset_status()
     analysis['project'] = project_data
+    user_id = _feedback_actor_id()
+    analysis['personalized_ranking_status'] = {
+        'status': 'not_personalized',
+        'message': 'No signed-in user preferences were applied; original rankings and evidence are unchanged.',
+    }
     connection = None
     cursor = None
     try:
@@ -3770,10 +3999,31 @@ def project_analyze():
         )
         version = cursor.fetchone()['next_version']
         analysis['project_id'] = project_id
+        snapshot_analysis = copy.deepcopy(analysis)
+        snapshot_analysis.pop('personalized_ranking_status', None)
+        if user_id is not None:
+            paper_preferences = load_preferences(cursor, user_id, 'paper')
+            innovation_preferences = load_preferences(cursor, user_id, 'innovation')
+            ranked_papers = rank_items(analysis.get('papers', []), 'paper', paper_preferences)
+            ranked_innovations = rank_items(
+                analysis.get('innovations', []),
+                'innovation',
+                innovation_preferences,
+            )
+            analysis['papers'] = ranked_papers
+            analysis['innovations'] = ranked_innovations
+            analysis['recommendations'] = analysis['innovations']
+            analysis['personalized_ranking_status'] = {
+                'status': 'applied',
+                'message': 'Your saved preferences were considered; any adjustment affects ordering only. Source scores and evidence are unchanged.',
+            }
         analysis['analysis_mode'] = 'live'
         analysis['source_status'] = source_status
         analysis['dataset_status'] = dataset_status
-        snapshot_data = {'project': project_data, 'analysis': analysis}
+        snapshot_analysis['analysis_mode'] = 'live'
+        snapshot_analysis['source_status'] = source_status
+        snapshot_analysis['dataset_status'] = dataset_status
+        snapshot_data = {'project': project_data, 'analysis': snapshot_analysis}
         cursor.execute(
             'INSERT INTO project_analysis_snapshots '
             '(project_id, version, mode, snapshot_data, source_status, dataset_status) '
@@ -3808,6 +4058,11 @@ def project_analyze():
     except mysql.connector.Error:
         if connection:
             connection.rollback()
+        if user_id is not None and analysis['personalized_ranking_status']['status'] != 'applied':
+            analysis['personalized_ranking_status'] = {
+                'status': 'unavailable',
+                'message': 'Your feedback preferences could not be loaded; the original ranking is shown.',
+            }
         analysis['persistence'] = 'Database unavailable; analysis returned without saving.'
         analysis['recommendation_persistence'] = _persist_recommendations(
             analysis['innovations'],
@@ -4229,10 +4484,12 @@ def dataset_search():
     from requests.exceptions import RequestException
     from services.dataset_search import DATASET_MODEL_NAME, search_datasets
 
+    project_id = None
     if request.method == 'POST':
         body = request.get_json(silent=True)
         if not _is_object(body):
             return _error('validation_error', 'Request body must be a JSON object', 400)
+        project_id = body.get('project_id')
         query_parts = []
         for field, max_length in (('q', 200), ('title', 500), ('description', 5000), ('domain', 200)):
             value = body.get(field)
@@ -4254,6 +4511,7 @@ def dataset_search():
         if not isinstance(include_gated, bool):
             return _error('validation_error', 'include_gated must be true or false', 400)
     else:
+        project_id = request.args.get('project_id')
         query_parts = []
         for field, max_length in (('q', 200), ('description', 5000), ('domain', 200)):
             value = request.args.get(field, '').strip()
@@ -4284,6 +4542,16 @@ def dataset_search():
             return _error('validation_error', 'include_gated must be true or false', 400)
         include_gated = include_gated_value == 'true'
 
+    if project_id is not None:
+        try:
+            if isinstance(project_id, bool):
+                raise ValueError
+            project_id = int(project_id)
+            if project_id < 1:
+                raise ValueError
+        except (TypeError, ValueError):
+            return _error('validation_error', 'project_id must be a positive integer', 400)
+
     if not query:
         return _error('validation_error', 'q or project description fields are required', 400)
     if len(query) > 7000:
@@ -4297,6 +4565,36 @@ def dataset_search():
         datasets = search_datasets(query, include_gated=include_gated, filters=filters)
     except (RequestException, ValueError, OSError, RuntimeError, ImportError) as error:
         return jsonify({'error': f'Dataset search failed: {error}'}), 502
+    personalized_ranking_status = {
+        'status': 'not_personalized',
+        'message': 'No project feedback preferences were applied; the original order is retained.',
+    }
+    if project_id is not None:
+        user_id = _feedback_actor_id()
+        if user_id is None:
+            return _error('authentication_required', 'Sign in to use project ranking preferences.', 401)
+        connection = None
+        cursor = None
+        try:
+            connection = db()
+            cursor = connection.cursor(dictionary=True)
+            preferences = load_preferences(cursor, user_id, 'dataset')
+            datasets = rank_items(datasets, 'dataset', preferences)
+            personalized_ranking_status = {
+                'status': 'applied',
+                'message': 'Your saved preferences were considered; any adjustment affects ordering only. Source scores and evidence are unchanged.',
+            }
+        except mysql.connector.Error:
+            logger.exception('Could not apply project dataset preferences')
+            return _error('feedback_unavailable', 'Personalized dataset ranking is unavailable.', 503)
+        except ValueError:
+            logger.exception('Dataset records could not be ranked without discarding results')
+            return _error('ranking_failed', 'Dataset results could not be safely ranked.', 502)
+        finally:
+            if cursor:
+                cursor.close()
+            if connection:
+                connection.close()
     return jsonify({
         'datasets': datasets,
         'source': 'Hugging Face Datasets',
@@ -4304,6 +4602,7 @@ def dataset_search():
         'query': query,
         'filters': filters,
         'include_gated': include_gated,
+        'personalized_ranking_status': personalized_ranking_status,
     })
 
 

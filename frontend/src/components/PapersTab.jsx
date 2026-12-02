@@ -3,11 +3,12 @@ import {
   Search, ExternalLink, Copy, Check, Filter, 
   Calendar, Users, BookOpen, ChevronDown, ChevronUp, Sparkles 
 } from 'lucide-react';
+import ItemFeedbackControls from './ItemFeedbackControls';
 
-export default function PapersTab({ papers = [] }) {
+export default function PapersTab({ papers = [], feedbackEnabled = false, onFeedback }) {
   const [searchTerm, setSearchTerm] = useState('');
   const [minScore, setMinScore] = useState(0);
-  const [sortBy, setSortBy] = useState('score-desc');
+  const [sortBy, setSortBy] = useState('feedback');
   const [expandedIndex, setExpandedIndex] = useState(null);
   const [copiedIndex, setCopiedIndex] = useState(null);
 
@@ -29,6 +30,12 @@ export default function PapersTab({ papers = [] }) {
         const yearA = parseInt(a.year) || 0;
         const yearB = parseInt(b.year) || 0;
 
+        if (sortBy === 'feedback') {
+          const positionA = a.feedback_ranking?.position;
+          const positionB = b.feedback_ranking?.position;
+          if (Number.isFinite(positionA) && Number.isFinite(positionB)) return positionA - positionB;
+          return 0;
+        }
         if (sortBy === 'score-desc') return scoreB - scoreA;
         if (sortBy === 'score-asc') return scoreA - scoreB;
         if (sortBy === 'year-desc') return yearB - yearA;
@@ -98,6 +105,7 @@ export default function PapersTab({ papers = [] }) {
                 onChange={(e) => setSortBy(e.target.value)}
                 className="text-xs py-1.5 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 focus:outline-hidden"
               >
+                <option value="feedback">Project ranking (feedback-aware)</option>
                 <option value="score-desc">Similarity (High → Low)</option>
                 <option value="score-asc">Similarity (Low → High)</option>
                 <option value="year-desc">Year (Newest First)</option>
@@ -232,6 +240,12 @@ export default function PapersTab({ papers = [] }) {
                     </a>
                   )}
                 </div>
+                <ItemFeedbackControls
+                  item={paper}
+                  itemType="paper"
+                  enabled={feedbackEnabled}
+                  onSubmit={onFeedback}
+                />
               </article>
             );
           })}

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Lightbulb, CheckCircle2, Circle, AlertCircle, Wrench, Sparkles, TrendingUp } from 'lucide-react';
 import EvidenceBadge from './EvidenceBadge';
+import ItemFeedbackControls from './ItemFeedbackControls';
 
 function verificationStatus(status) {
   if (status === 'evidence_supported') return 'verified';
@@ -8,7 +9,11 @@ function verificationStatus(status) {
   return 'unsupported';
 }
 
-export default function InnovationsTab({ innovations = [] }) {
+export default function InnovationsTab({
+  innovations = [],
+  feedbackEnabled = false,
+  onFeedback,
+}) {
   const [selectedFeatures, setSelectedFeatures] = useState({});
 
   const toggleFeature = (index) => {
@@ -115,6 +120,12 @@ export default function InnovationsTab({ innovations = [] }) {
                           label="Claim evidence"
                         />
                       </div>
+                      <ItemFeedbackControls
+                        item={item}
+                        itemType="innovation"
+                        enabled={feedbackEnabled}
+                        onSubmit={onFeedback}
+                      />
                     </div>
                   </div>
 
