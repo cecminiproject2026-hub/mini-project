@@ -41,6 +41,7 @@ import ReportTab from './components/ReportTab';
 import SnapshotsTab from './components/SnapshotsTab';
 import EvidenceTab from './components/EvidenceTab';
 import CollaborationTab from './components/CollaborationTab';
+import ExperimentPlanTab from './components/ExperimentPlanTab';
 
 const API = import.meta.env.VITE_API_URL || '';
 
@@ -290,6 +291,7 @@ function App() {
     { id: 'Final Report', label: 'Final Report', icon: FileText, count: null },
     { id: 'Evidence', label: 'Evidence', icon: BadgeCheck, count: data?.evidence?.length },
     { id: 'Snapshots', label: 'Snapshots', icon: History, count: null },
+    ...(projectId ? [{ id: 'Experiment Plan', label: 'Experiment Plan', icon: FlaskConical, count: null }] : []),
     ...(auth.user && projectId ? [{ id: 'Collaboration', label: 'Collaboration', icon: Users, count: null }] : [])
   ];
 
@@ -434,7 +436,9 @@ function App() {
             </div>
 
             {/* Content Display: Empty Welcome Screen OR Active Tab */}
-            {tab === 'Evidence' ? (
+            {tab === 'Experiment Plan' ? (
+              <ExperimentPlanTab projectId={projectId} project={form} analysis={data} />
+            ) : tab === 'Evidence' ? (
               <EvidenceTab providerStatus={data?.api_status || {}} />
             ) : tab === 'Snapshots' ? (
               <SnapshotsTab

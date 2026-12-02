@@ -48,6 +48,11 @@ from services.report_export import (
     render_zotero,
 )
 from services.collaboration import normalize_email, send_project_invite, token_digest
+from services.experiment_plans import (
+    decode_plan_data,
+    render_experiment_plan_markdown,
+    validate_experiment_plan,
+)
 
 app = Flask(__name__)
 app.config.from_object(Config)
@@ -210,6 +215,8 @@ def enforce_project_privacy():
             protected_project_id = match.group(1)
             if request.method == 'DELETE' or path.endswith('/archive'):
                 role_required = {'owner'}
+            elif '/experiment-plans' in path and request.method in {'POST', 'PUT', 'DELETE'}:
+                role_required = {'owner', 'student', 'advisor'}
             elif path.endswith('/restore') or (
                 path.endswith('/comments') and request.method == 'POST'
             ):
@@ -2565,6 +2572,206 @@ def get_project(project_id):
         return jsonify({'project': project, 'latest_snapshot': latest_snapshot})
     except Exception:
         return _snapshot_error('Could not load project.')
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+def _experiment_plan_response(row):
+    return {
+        'id': row['id'],
+        'project_id': row['project_id'],
+        'plan': decode_plan_data(row['plan_data']),
+        'created_at': _serialize_datetime(row['created_at']),
+        'updated_at': _serialize_datetime(row['updated_at']),
+    }
+
+
+@app.get('/api/projects/<int:project_id>/experiment-plans')
+def list_experiment_plans(project_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT id, project_id, plan_data, created_at, updated_at '
+            'FROM project_experiment_plans WHERE project_id=%s ORDER BY updated_at DESC, id DESC',
+            (project_id,),
+        )
+        return jsonify({'plans': [_experiment_plan_response(row) for row in cursor.fetchall()]})
+    except mysql.connector.Error:
+        logger.exception('Could not load experiment plans')
+        return _error('experiment_plans_unavailable', 'Experiment plans could not be loaded.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.post('/api/projects/<int:project_id>/experiment-plans')
+def create_experiment_plan(project_id):
+    body = request.get_json(silent=True)
+    if not _is_object(body):
+        return _error('validation_error', 'Request body must be a JSON object.', 400)
+    plan, error = validate_experiment_plan(body.get('plan'))
+    if error:
+        return _error('validation_error', error, 400)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        actor_id = getattr(g, 'current_user', None)
+        actor_id = actor_id['id'] if actor_id else None
+        cursor.execute(
+            'INSERT INTO project_experiment_plans(project_id, plan_data, created_by, updated_by) '
+            'VALUES(%s, %s, %s, %s)',
+            (project_id, json.dumps(plan), actor_id, actor_id),
+        )
+        plan_id = cursor.lastrowid
+        if actor_id:
+            _record_activity(
+                cursor, project_id, actor_id, 'experiment_plan_created',
+                'experiment_plan', str(plan_id), {'title': plan['title']},
+            )
+        cursor.execute(
+            'SELECT id, project_id, plan_data, created_at, updated_at '
+            'FROM project_experiment_plans WHERE id=%s AND project_id=%s',
+            (plan_id, project_id),
+        )
+        row = cursor.fetchone()
+        connection.commit()
+        return jsonify({'data': _experiment_plan_response(row)}), 201
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not save experiment plan')
+        return _error('experiment_plan_save_failed', 'Experiment plan could not be saved.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.get('/api/projects/<int:project_id>/experiment-plans/<int:plan_id>')
+def get_experiment_plan(project_id, plan_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT id, project_id, plan_data, created_at, updated_at '
+            'FROM project_experiment_plans WHERE id=%s AND project_id=%s',
+            (plan_id, project_id),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return _error('not_found', 'Experiment plan not found.', 404)
+        return jsonify({'data': _experiment_plan_response(row)})
+    except mysql.connector.Error:
+        logger.exception('Could not load experiment plan')
+        return _error('experiment_plans_unavailable', 'Experiment plan could not be loaded.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.put('/api/projects/<int:project_id>/experiment-plans/<int:plan_id>')
+def update_experiment_plan(project_id, plan_id):
+    body = request.get_json(silent=True)
+    if not _is_object(body):
+        return _error('validation_error', 'Request body must be a JSON object.', 400)
+    plan, error = validate_experiment_plan(body.get('plan'))
+    if error:
+        return _error('validation_error', error, 400)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        actor_id = getattr(g, 'current_user', None)
+        actor_id = actor_id['id'] if actor_id else None
+        cursor.execute(
+            'UPDATE project_experiment_plans SET plan_data=%s, updated_by=%s '
+            'WHERE id=%s AND project_id=%s',
+            (json.dumps(plan), actor_id, plan_id, project_id),
+        )
+        if cursor.rowcount == 0:
+            cursor.execute(
+                'SELECT id FROM project_experiment_plans WHERE id=%s AND project_id=%s',
+                (plan_id, project_id),
+            )
+            if not cursor.fetchone():
+                return _error('not_found', 'Experiment plan not found.', 404)
+        if actor_id:
+            _record_activity(
+                cursor, project_id, actor_id, 'experiment_plan_updated',
+                'experiment_plan', str(plan_id), {'title': plan['title']},
+            )
+        cursor.execute(
+            'SELECT id, project_id, plan_data, created_at, updated_at '
+            'FROM project_experiment_plans WHERE id=%s AND project_id=%s',
+            (plan_id, project_id),
+        )
+        row = cursor.fetchone()
+        connection.commit()
+        return jsonify({'data': _experiment_plan_response(row)})
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not update experiment plan')
+        return _error('experiment_plan_save_failed', 'Experiment plan could not be saved.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.get('/api/projects/<int:project_id>/experiment-plans/<int:plan_id>/export')
+def export_experiment_plan(project_id, plan_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT id, project_id, plan_data, created_at, updated_at '
+            'FROM project_experiment_plans WHERE id=%s AND project_id=%s',
+            (plan_id, project_id),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return _error('not_found', 'Experiment plan not found.', 404)
+        stored = _experiment_plan_response(row)
+        export_format = request.args.get('format', 'json').lower()
+        if export_format == 'json':
+            response = make_response(jsonify({
+                'project_id': project_id,
+                'plan_id': plan_id,
+                'created_at': stored['created_at'],
+                'updated_at': stored['updated_at'],
+                'plan': stored['plan'],
+            }))
+            response.headers['Content-Disposition'] = f'attachment; filename="experiment-plan-{plan_id}.json"'
+            return response
+        if export_format == 'markdown':
+            response = make_response(render_experiment_plan_markdown(stored['plan'], project_id, plan_id))
+            response.mimetype = 'text/markdown'
+            response.headers['Content-Disposition'] = f'attachment; filename="experiment-plan-{plan_id}.md"'
+            return response
+        return _error('validation_error', 'format must be json or markdown.', 400)
+    except mysql.connector.Error:
+        logger.exception('Could not export experiment plan')
+        return _error('experiment_plans_unavailable', 'Experiment plan could not be exported.', 503)
     finally:
         if cursor:
             cursor.close()

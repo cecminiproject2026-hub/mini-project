@@ -65,6 +65,21 @@ class ProjectPrivacyTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json['error']['code'], 'csrf_failed')
 
+    @patch('app._project_membership')
+    @patch('app._current_user')
+    def test_viewers_cannot_create_experiment_plans(self, current_user, membership):
+        current_user.return_value = {'id': 8, 'email': 'viewer@example.test'}
+        membership.return_value = {'role': 'viewer', 'sharing_enabled': True}
+        with self.client.session_transaction() as browser_session:
+            browser_session['csrf_token'] = 'test-csrf-token'
+        response = self.client.post(
+            '/api/projects/41/experiment-plans',
+            json={'plan': {}},
+            headers={'X-CSRF-Token': 'test-csrf-token'},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json['error']['code'], 'forbidden')
+
 
 if __name__ == '__main__':
     unittest.main()
