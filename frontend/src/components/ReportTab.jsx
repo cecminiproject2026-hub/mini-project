@@ -3,6 +3,13 @@ import {
   Printer, Download, Copy, Check, FileText, 
   Sparkles, CheckCircle2, Award, Calendar, Layers 
 } from 'lucide-react';
+import EvidenceBadge from './EvidenceBadge';
+
+function recommendationStatus(status) {
+  if (status === 'evidence_supported') return 'verified';
+  if (status === 'partially_verified') return 'partially_supported';
+  return 'unsupported';
+}
 
 export default function ReportTab({ data, form }) {
   const [copied, setCopied] = useState(false);
@@ -191,6 +198,16 @@ ${papers.map((p, i) => `${i + 1}. *${p.title}* (${p.year || 'n.d.'}) - Similarit
                   <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
                     {g.description}
                   </p>
+                  <div className="no-print mt-2">
+                    <EvidenceBadge
+                      claimText={`${g.title || 'Research gap'}: ${g.description || ''}`}
+                      category="research_gap"
+                      evidenceIds={g.supporting_evidence_ids || g.evidence_ids || []}
+                      status={g.verification_status || g.evidence_status || 'unsupported'}
+                      missingEvidence={!g.supporting_evidence_ids?.length && !g.evidence_ids?.length}
+                      label="Claim evidence"
+                    />
+                  </div>
                 </div>
               ))
             )}
@@ -215,6 +232,16 @@ ${papers.map((p, i) => `${i + 1}. *${p.title}* (${p.year || 'n.d.'}) - Similarit
                   <p className="text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">
                     {inv.why}
                   </p>
+                  <div className="no-print mt-2">
+                    <EvidenceBadge
+                      claimText={`${inv.feature || 'Innovation recommendation'}: ${inv.why || ''}`}
+                      category="recommendation"
+                      evidenceIds={inv.supporting_evidence_ids || []}
+                      status={recommendationStatus(inv.evidence_status)}
+                      missingEvidence={!inv.supporting_evidence_ids?.length}
+                      label="Claim evidence"
+                    />
+                  </div>
                 </div>
               </div>
             ))}
@@ -244,6 +271,16 @@ ${papers.map((p, i) => `${i + 1}. *${p.title}* (${p.year || 'n.d.'}) - Similarit
                 <span className="text-[10px] text-slate-400 block mt-1">
                   Evidence IDs: {[...(supportingEvidence[k]?.supports || []), ...(supportingEvidence[k]?.limits || [])].join(', ') || 'none'}
                 </span>
+                <div className="no-print mt-2 flex justify-center">
+                  <EvidenceBadge
+                    claimText={`${k.replaceAll('_', ' ')} score: ${scoreExplanations[k] || ''}`}
+                    category="evaluation_score"
+                    evidenceIds={[...(supportingEvidence[k]?.supports || []), ...(supportingEvidence[k]?.limits || [])]}
+                    status={Number.isFinite(v) && [...(supportingEvidence[k]?.supports || []), ...(supportingEvidence[k]?.limits || [])].length ? 'verified' : 'unsupported'}
+                    missingEvidence={!supportingEvidence[k]?.supports?.length || !supportingEvidence[k]?.limits?.length || (missingEvidence[k] || []).length > 0}
+                    label="Score evidence"
+                  />
+                </div>
                 {missingEvidence[k]?.length > 0 && (
                   <span className="text-[10px] text-amber-700 dark:text-amber-300 block mt-1">
                     Evidence needed

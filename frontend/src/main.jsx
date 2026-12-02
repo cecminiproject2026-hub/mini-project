@@ -17,7 +17,8 @@ import {
   Check, 
   Layers,
   FlaskConical,
-  History
+  History,
+  BadgeCheck
 } from 'lucide-react';
 
 import './index.css';
@@ -36,6 +37,7 @@ import InnovationsTab from './components/InnovationsTab';
 import EvaluationTab from './components/EvaluationTab';
 import ReportTab from './components/ReportTab';
 import SnapshotsTab from './components/SnapshotsTab';
+import EvidenceTab from './components/EvidenceTab';
 
 const API = import.meta.env.VITE_API_URL || '';
 
@@ -239,6 +241,7 @@ function App() {
     { id: 'Innovation', label: 'Innovation', icon: Lightbulb, count: data?.innovations?.length },
     { id: 'Evaluation', label: 'Evaluation', icon: Award, count: null },
     { id: 'Final Report', label: 'Final Report', icon: FileText, count: null },
+    { id: 'Evidence', label: 'Evidence', icon: BadgeCheck, count: data?.evidence?.length },
     { id: 'Snapshots', label: 'Snapshots', icon: History, count: null }
   ];
 
@@ -346,7 +349,9 @@ function App() {
             </div>
 
             {/* Content Display: Empty Welcome Screen OR Active Tab */}
-            {tab === 'Snapshots' ? (
+            {tab === 'Evidence' ? (
+              <EvidenceTab providerStatus={data?.api_status || {}} />
+            ) : tab === 'Snapshots' ? (
               <SnapshotsTab
                 projectId={projectId}
                 onProjectChange={handleSelectProject}
@@ -423,6 +428,22 @@ function App() {
                     >
                       Run Live API Analysis →
                     </button>
+                  </div>
+                )}
+
+                {data?.api_status && Object.values(data.api_status).some(Boolean) && (
+                  <div role="status" className="no-print rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+                    <strong>
+                      {Object.values(data.api_status).every(Boolean) ? 'Research providers unavailable' : 'Partial provider results'}
+                    </strong>
+                    <ul className="mt-1 flex flex-col gap-1 sm:flex-row sm:flex-wrap sm:gap-x-4">
+                      {Object.entries(data.api_status).map(([provider, providerError]) => (
+                        <li key={provider}>
+                          <span className="font-semibold">{provider.replaceAll('_', ' ')}:</span>{' '}
+                          {providerError ? `Unavailable — ${providerError}` : 'Responded'}
+                        </li>
+                      ))}
+                    </ul>
                   </div>
                 )}
 

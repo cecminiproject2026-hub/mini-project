@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, ShieldCheck, Info, CheckCircle2 } from 'lucide-react';
+import EvidenceBadge from './EvidenceBadge';
 
 export default function LimitationsTab({ limitations = [] }) {
   return (
@@ -47,6 +48,17 @@ export default function LimitationsTab({ limitations = [] }) {
                 <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300">
                   {item.type ? 'AI Detected' : 'Heuristic'}
                 </span>
+              </div>
+
+              <div className="mb-3">
+                <EvidenceBadge
+                  claimText={`${item.theme || 'Limitation'}: ${item.claim_text || item.description || item.matched_phrase || item.theme || ''}`}
+                  category="limitation_claim"
+                  evidenceIds={item.supporting_evidence_ids || item.evidence_ids || []}
+                  status={item.verification_status || item.evidence_status || 'unsupported'}
+                  missingEvidence={!item.supporting_evidence_ids?.length && !item.evidence_ids?.length}
+                  label="Claim evidence"
+                />
               </div>
 
               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 my-3">

@@ -1,6 +1,13 @@
 import React, { useState } from 'react';
 import { Lightbulb, CheckCircle2, Circle, AlertCircle, Wrench, Sparkles, TrendingUp } from 'lucide-react';
-// Support for recommendation feature
+import EvidenceBadge from './EvidenceBadge';
+
+function verificationStatus(status) {
+  if (status === 'evidence_supported') return 'verified';
+  if (status === 'partially_verified') return 'partially_supported';
+  return 'unsupported';
+}
+
 export default function InnovationsTab({ innovations = [] }) {
   const [selectedFeatures, setSelectedFeatures] = useState({});
 
@@ -69,8 +76,7 @@ export default function InnovationsTab({ innovations = [] }) {
             return (
               <div
                 key={idx}
-                onClick={() => toggleFeature(idx)}
-                className={`cursor-pointer rounded-2xl border p-5 sm:p-6 transition-all duration-200 ${
+                className={`rounded-2xl border p-5 sm:p-6 transition-all duration-200 ${
                   isChecked
                     ? 'bg-indigo-50/40 dark:bg-indigo-950/20 border-indigo-300 dark:border-indigo-700 shadow-sm'
                     : 'bg-white dark:bg-slate-900 border-slate-200/80 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
@@ -80,6 +86,8 @@ export default function InnovationsTab({ innovations = [] }) {
                   <div className="flex items-start gap-3">
                     <button
                       type="button"
+                      onClick={() => toggleFeature(idx)}
+                      aria-pressed={isChecked}
                       className="mt-0.5 text-indigo-600 dark:text-indigo-400 focus:outline-hidden"
                       aria-label={isChecked ? 'Deselect milestone' : 'Select milestone'}
                     >
@@ -97,6 +105,16 @@ export default function InnovationsTab({ innovations = [] }) {
                       <p className="text-xs text-slate-600 dark:text-slate-300 mt-2 leading-relaxed sm:text-sm">
                         {item.why}
                       </p>
+                      <div className="mt-3">
+                        <EvidenceBadge
+                          claimText={`${item.feature || 'Innovation recommendation'}: ${item.why || ''}`}
+                          category="recommendation"
+                          evidenceIds={item.supporting_evidence_ids || []}
+                          status={verificationStatus(item.evidence_status)}
+                          missingEvidence={!item.supporting_evidence_ids?.length}
+                          label="Claim evidence"
+                        />
+                      </div>
                     </div>
                   </div>
 

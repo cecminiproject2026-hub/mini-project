@@ -7,6 +7,7 @@ import {
   FileText, CheckCircle2, TrendingUp, Layers, 
   Sparkles, AlertTriangle, Lightbulb, ExternalLink, ArrowRight 
 } from 'lucide-react';
+import EvidenceBadge from './EvidenceBadge';
 
 export default function OverviewTab({ data, form, theme, setTab }) {
   const papers = data?.papers || [];
@@ -35,6 +36,8 @@ export default function OverviewTab({ data, form, theme, setTab }) {
   const topPaper = papers[0];
   const topLimitation = data?.limitations?.[0];
   const topInnovation = data?.innovations?.[0];
+  const innovationEvidence = data?.supporting_evidence?.innovation || {};
+  const innovationEvidenceIds = [...(innovationEvidence.supports || []), ...(innovationEvidence.limits || [])];
 
   return (
     <div className="space-y-6">
@@ -113,6 +116,16 @@ export default function OverviewTab({ data, form, theme, setTab }) {
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-2">
             Evidence-balance estimate
           </p>
+          <div className="mt-2">
+            <EvidenceBadge
+              claimText={`Innovation score: ${data?.score_explanation?.innovation || data?.evaluation_explanations?.innovation || 'Evidence-balance estimate'}`}
+              category="evaluation_score"
+              evidenceIds={innovationEvidenceIds}
+              status={Number.isFinite(score.innovation) && innovationEvidenceIds.length ? 'verified' : 'unsupported'}
+              missingEvidence={innovationEvidenceIds.length === 0 || (data?.missing_evidence?.innovation || []).length > 0}
+              label="Score evidence"
+            />
+          </div>
         </div>
 
       </div>
@@ -277,6 +290,16 @@ export default function OverviewTab({ data, form, theme, setTab }) {
                   </a>
                 )}
               </div>
+              <div className="mt-3">
+                <EvidenceBadge
+                  claimText={`${topLimitation.theme || 'Limitation'}: ${topLimitation.claim_text || topLimitation.description || topLimitation.theme || ''}`}
+                  category="limitation_claim"
+                  evidenceIds={topLimitation.supporting_evidence_ids || topLimitation.evidence_ids || []}
+                  status={topLimitation.verification_status || topLimitation.evidence_status || 'unsupported'}
+                  missingEvidence={!topLimitation.supporting_evidence_ids?.length && !topLimitation.evidence_ids?.length}
+                  label="Claim evidence"
+                />
+              </div>
             </>
           ) : (
             <p className="text-xs text-slate-400">No papers retrieved yet.</p>
@@ -306,6 +329,16 @@ export default function OverviewTab({ data, form, theme, setTab }) {
                 >
                   View All →
                 </button>
+              </div>
+              <div className="mt-3">
+                <EvidenceBadge
+                  claimText={`${topInnovation.feature || 'Innovation recommendation'}: ${topInnovation.why || ''}`}
+                  category="recommendation"
+                  evidenceIds={topInnovation.supporting_evidence_ids || []}
+                  status={topInnovation.evidence_status === 'evidence_supported' ? 'verified' : topInnovation.evidence_status === 'partially_verified' ? 'partially_supported' : 'unsupported'}
+                  missingEvidence={!topInnovation.supporting_evidence_ids?.length}
+                  label="Claim evidence"
+                />
               </div>
             </>
           ) : (

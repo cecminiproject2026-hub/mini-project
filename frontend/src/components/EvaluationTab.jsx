@@ -1,5 +1,6 @@
 import React from 'react';
 import { Award, HelpCircle } from 'lucide-react';
+import EvidenceBadge from './EvidenceBadge';
 
 export default function EvaluationTab({
   score = {},
@@ -75,6 +76,10 @@ export default function EvaluationTab({
           const evidence = supportingEvidence[metric] || {};
           const missing = missingEvidence[metric] || [];
           const confidence = scoreConfidence[metric];
+          const evidenceIds = [...(evidence.supports || []), ...(evidence.limits || [])];
+          const evidenceStatus = Number.isFinite(val) && evidenceIds.length
+            ? 'verified'
+            : 'unsupported';
 
           return (
             <div
@@ -106,6 +111,16 @@ export default function EvaluationTab({
               <p className="text-[11px] text-slate-400 mt-2">
                 Confidence: {Number.isFinite(confidence) ? `${Math.round(confidence * 100)}%` : 'Unavailable'}
               </p>
+              <div className="mt-2">
+                <EvidenceBadge
+                  claimText={`${formattedName} score: ${explanation}`}
+                  category="evaluation_score"
+                  evidenceIds={evidenceIds}
+                  status={evidenceStatus}
+                  missingEvidence={missing.length > 0 || evidenceIds.length === 0}
+                  label="Score evidence"
+                />
+              </div>
               {(evidence.supports?.length > 0 || evidence.limits?.length > 0) && (
                 <p className="text-[11px] text-slate-400 mt-1">
                   Evidence IDs — supports: {evidence.supports?.join(', ') || 'none'}; limits: {evidence.limits?.join(', ') || 'none'}

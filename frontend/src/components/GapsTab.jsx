@@ -1,5 +1,6 @@
 import React from 'react';
 import { Target, Compass, Sparkles, HelpCircle, Check, ArrowRight } from 'lucide-react';
+import EvidenceBadge from './EvidenceBadge';
 
 export default function GapsTab({ gaps = [], setTab }) {
   return (
@@ -52,6 +53,17 @@ export default function GapsTab({ gaps = [], setTab }) {
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed sm:text-sm">
                 {gap.description}
               </p>
+
+              <div className="mt-3">
+                <EvidenceBadge
+                  claimText={`${gap.title || 'Research gap'}: ${gap.description || ''}`}
+                  category="research_gap"
+                  evidenceIds={gap.supporting_evidence_ids || gap.evidence_ids || []}
+                  status={gap.verification_status || gap.evidence_status || 'unsupported'}
+                  missingEvidence={!gap.supporting_evidence_ids?.length && !gap.evidence_ids?.length}
+                  label="Claim evidence"
+                />
+              </div>
 
               {gap.basis && (
                 <div className="mt-4 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 text-xs">

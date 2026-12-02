@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Download, Search, ExternalLink, HelpCircle, FileSpreadsheet } from 'lucide-react';
-// test changes 
+import EvidenceBadge from './EvidenceBadge';
+
 export default function ComparisonTab({ comparison = [] }) {
   const [filterText, setFilterText] = useState('');
 
@@ -14,7 +15,6 @@ export default function ComparisonTab({ comparison = [] }) {
       (item.limitations || '').toLowerCase().includes(q)
     );
   });
-// test changes git 
   const exportToCSV = () => {
     const headers = ['Title', 'Year', 'Source', 'Methodology', 'Dataset', 'Limitations'];
     const rows = filtered.map((p) => [
@@ -153,6 +153,16 @@ export default function ComparisonTab({ comparison = [] }) {
                     ) : (
                       <span className="text-slate-400">{p.source || '—'}</span>
                     )}
+                    <div className="mt-2">
+                      <EvidenceBadge
+                        claimText={`${p.title || 'Research paper'}: methodology ${p.methodology || 'not reported'}; dataset ${p.dataset || 'not reported'}; limitations ${p.limitations || 'not reported'}.`}
+                        category="paper_summary"
+                        evidenceIds={p.supporting_evidence_ids || p.evidence_ids || []}
+                        status={p.verification_status || p.evidence_status || 'unsupported'}
+                        missingEvidence={!p.supporting_evidence_ids?.length && !p.evidence_ids?.length}
+                        label="Claim evidence"
+                      />
+                    </div>
                   </td>
                 </tr>
               ))
