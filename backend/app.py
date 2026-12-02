@@ -30,6 +30,7 @@ from services.evaluation import (
 )
 from services.recommendations import generate_recommendations
 from services.novelty_search import search_novelty_sources
+from services.paper_review import extract_paper_review
 
 app = Flask(__name__)
 app.config.from_object(Config)
@@ -51,10 +52,11 @@ _demo_evidence_reviews = []
 _demo_recommendations = {}
 _demo_recommendation_decisions = []
 _demo_documents = {}
+_demo_paper_reviews = {}
 _demo_ids = {
     'snapshot': 0, 'source': 0, 'evidence': 0, 'claim': 0,
     'verification': 0, 'review': 0, 'recommendation': 0,
-    'recommendation_decision': 0,
+    'recommendation_decision': 0, 'paper_review': 0,
 }
 _demo_document_id = 0
 
@@ -1295,6 +1297,234 @@ def get_evidence_reviews(evidence_id):
             return _error('not_found', 'Evidence record not found', 404)
         reviews = [item for item in _demo_evidence_reviews if item['evidence_id'] == evidence_id]
         return jsonify({'data': reviews, 'mode': 'demo'})
+
+
+def _validate_review_sections(value):
+    if not isinstance(value, list) or not value or len(value) > 1000:
+        return None, 'sections must be a non-empty array of at most 1000 sections'
+    sections = []
+    total_characters = 0
+    for index, section in enumerate(value):
+        if not _is_object(section):
+            return None, f'sections[{index}] must be an object'
+        title = section.get('section', section.get('section_title', 'Document'))
+        text = section.get('text', section.get('content'))
+        page_number = section.get('page_number')
+        if not isinstance(title, str) or not title.strip() or len(title) > 500:
+            return None, f'sections[{index}].section must be a non-empty string of 500 characters or fewer'
+        if not isinstance(text, str) or not text.strip():
+            return None, f'sections[{index}].text must be a non-empty string'
+        if page_number is not None and (type(page_number) is not int or page_number < 1):
+            return None, f'sections[{index}].page_number must be a positive integer or null'
+        total_characters += len(text)
+        if total_characters > MAX_DOCUMENT_BYTES:
+            return None, 'Combined section text exceeds the document size limit'
+        sections.append({
+            'section': title.strip(),
+            'page_number': page_number,
+            'text': text.strip(),
+        })
+    return sections, None
+
+
+def _paper_review_response(record):
+    return {
+        'id': record['id'],
+        'document_id': record.get('document_id'),
+        'title': record['title'],
+        'source_type': record['source_type'],
+        'fields': record['review_data']['fields'],
+        'methodology': record['review_data']['methodology'],
+        'created_at': record['created_at'],
+    }
+
+
+@app.post('/api/paper-reviews')
+def create_paper_review():
+    """Extracts a location-bearing structured review from an ingested document or supplied text."""
+    body = request.get_json(silent=True)
+    if not _is_object(body):
+        return _error('validation_error', 'Request body must be a JSON object', 400)
+
+    source_type = body.get('source_type')
+    if source_type is not None and (
+        not isinstance(source_type, str) or source_type not in {'abstract', 'full_text'}
+    ):
+        return _error('validation_error', 'source_type must be "abstract" or "full_text"', 400)
+
+    document_id = body.get('document_id')
+    title = body.get('title')
+    sections = None
+    persistence_mode = 'mysql'
+    if document_id is not None:
+        if isinstance(document_id, bool) or not isinstance(document_id, (int, str)):
+            return _error('validation_error', 'document_id must be a positive integer or demo document ID', 400)
+        document_id = str(document_id)
+        if document_id.startswith('demo-'):
+            document = _demo_documents.get(document_id)
+            if document is None:
+                return _error('not_found', 'Document not found', 404)
+            persistence_mode = 'demo'
+        elif document_id.isdigit() and int(document_id) > 0:
+            connection = None
+            cursor = None
+            try:
+                connection = db()
+                cursor = connection.cursor(dictionary=True)
+                cursor.execute(
+                    'SELECT id, title, filename, abstract, full_text, status '
+                    'FROM ingested_documents WHERE id=%s',
+                    (int(document_id),),
+                )
+                document = cursor.fetchone()
+                if document is None:
+                    return _error('not_found', 'Document not found', 404)
+                cursor.execute(
+                    'SELECT section_title AS section, page_number, content AS text '
+                    'FROM document_sections WHERE document_id=%s ORDER BY page_number, id',
+                    (int(document_id),),
+                )
+                document['sections'] = cursor.fetchall()
+            except mysql.connector.Error:
+                logger.exception('Could not load document for paper review')
+                return _error('database_unavailable', 'Document could not be loaded for review', 503)
+            finally:
+                if cursor:
+                    cursor.close()
+                if connection:
+                    connection.close()
+        else:
+            return _error('validation_error', 'document_id must be a positive integer or demo document ID', 400)
+
+        if document.get('status') != 'completed':
+            return _error('document_not_ready', 'Document must finish ingestion before review', 409)
+        if title is None:
+            title = document.get('title') or document.get('filename')
+        if source_type is None:
+            source_type = 'abstract' if not document.get('full_text') else 'full_text'
+        if source_type == 'abstract':
+            abstract = document.get('abstract')
+            if not isinstance(abstract, str) or not abstract.strip():
+                return _error('validation_error', 'The document has no abstract to review', 422)
+            sections = [{'section': 'Abstract', 'page_number': None, 'text': abstract}]
+        else:
+            sections = document.get('sections') or [{
+                'section': 'Document',
+                'page_number': None,
+                'text': document.get('full_text') or '',
+            }]
+    else:
+        title, error = _required_text(body, 'title', 1000)
+        if error:
+            return _error('validation_error', error, 400)
+        if source_type is None:
+            source_type = 'full_text' if body.get('full_text') else 'abstract'
+        if source_type == 'abstract':
+            text, error = _required_text(body, 'abstract', MAX_DOCUMENT_BYTES)
+            if error:
+                return _error('validation_error', error, 400)
+            sections = [{'section': 'Abstract', 'page_number': None, 'text': text}]
+        elif 'sections' in body:
+            sections, error = _validate_review_sections(body['sections'])
+            if error:
+                return _error('validation_error', error, 400)
+        else:
+            text, error = _required_text(body, 'full_text', MAX_DOCUMENT_BYTES)
+            if error:
+                return _error('validation_error', error, 400)
+            sections = [{'section': 'Document', 'page_number': None, 'text': text}]
+
+    if not isinstance(title, str) or not title.strip():
+        return _error('validation_error', 'title must be a non-empty string', 400)
+    title = title.strip()
+    review_data = extract_paper_review(sections)
+    created_at = datetime.now(timezone.utc).isoformat()
+    source_content = '\n'.join(section.get('text', '') for section in sections)
+    content_hash = hashlib.sha256(
+        f'{source_type}\n{title}\n{source_content}'.encode('utf-8')
+    ).hexdigest()
+
+    record = {
+        'id': None,
+        'document_id': document_id,
+        'title': title,
+        'source_type': source_type,
+        'content_hash': content_hash,
+        'review_data': review_data,
+        'created_at': created_at,
+    }
+    if persistence_mode == 'demo':
+        record['id'] = f'demo-review-{_next_demo_id("paper_review")}'
+        _demo_paper_reviews[record['id']] = record
+    else:
+        connection = None
+        cursor = None
+        try:
+            connection = db()
+            cursor = connection.cursor()
+            cursor.execute(
+                'INSERT INTO paper_reviews(document_id, title, source_type, content_hash, review_data) '
+                'VALUES(%s, %s, %s, %s, %s)',
+                (
+                    int(document_id) if document_id else None,
+                    title,
+                    source_type,
+                    content_hash,
+                    json.dumps(review_data, ensure_ascii=False),
+                ),
+            )
+            record['id'] = cursor.lastrowid
+            connection.commit()
+        except mysql.connector.Error:
+            if connection:
+                connection.rollback()
+            logger.exception('Could not persist paper review; using demo storage')
+            record['id'] = f'demo-review-{_next_demo_id("paper_review")}'
+            _demo_paper_reviews[record['id']] = record
+            persistence_mode = 'demo'
+        finally:
+            if cursor:
+                cursor.close()
+            if connection:
+                connection.close()
+
+    return jsonify({'data': _paper_review_response(record), 'mode': persistence_mode}), 201
+
+
+@app.get('/api/paper-reviews/<review_id>')
+def get_paper_review(review_id):
+    """Returns a saved structured paper review."""
+    if review_id.startswith('demo-review-'):
+        record = _demo_paper_reviews.get(review_id)
+        if record is None:
+            return _error('not_found', 'Paper review not found', 404)
+        return jsonify({'data': _paper_review_response(record), 'mode': 'demo'})
+    if not review_id.isdigit() or int(review_id) < 1:
+        return _error('validation_error', 'review_id must be a positive integer or demo review ID', 400)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT id, document_id, title, source_type, review_data, created_at '
+            'FROM paper_reviews WHERE id=%s',
+            (int(review_id),),
+        )
+        record = cursor.fetchone()
+        if record is None:
+            return _error('not_found', 'Paper review not found', 404)
+        record['review_data'] = _decode_json(record['review_data'])
+        record['created_at'] = _iso_timestamp(record['created_at'])
+        return jsonify({'data': _paper_review_response(record), 'mode': 'mysql'})
+    except mysql.connector.Error:
+        logger.exception('Could not load paper review')
+        return _error('database_unavailable', 'Paper review could not be loaded', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
 
 
 @app.post('/api/documents/upload')

@@ -179,3 +179,14 @@ CREATE TABLE IF NOT EXISTS document_sections (
  INDEX idx_document_sections_document_page (document_id, page_number),
  FOREIGN KEY(document_id) REFERENCES ingested_documents(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS paper_reviews (
+ id BIGINT AUTO_INCREMENT PRIMARY KEY,
+ document_id BIGINT NULL,
+ title VARCHAR(1000) NOT NULL,
+ source_type ENUM('abstract', 'full_text') NOT NULL,
+ content_hash CHAR(64) NOT NULL,
+ review_data JSON NOT NULL,
+ created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ INDEX idx_paper_reviews_document_created (document_id, created_at),
+ FOREIGN KEY(document_id) REFERENCES ingested_documents(id) ON DELETE SET NULL
+);
