@@ -20,7 +20,8 @@ import {
   History,
   BadgeCheck,
   Users,
-  Cpu
+  Cpu,
+  Bell
 } from 'lucide-react';
 
 import { apiFetch, setCsrfToken } from './lib/api';
@@ -44,6 +45,7 @@ import EvidenceTab from './components/EvidenceTab';
 import CollaborationTab from './components/CollaborationTab';
 import ExperimentPlanTab from './components/ExperimentPlanTab';
 import HardwareEstimatorTab from './components/HardwareEstimatorTab';
+import ProjectAlertsTab from './components/ProjectAlertsTab';
 
 const API = import.meta.env.VITE_API_URL || '';
 
@@ -295,6 +297,7 @@ function App() {
     { id: 'Snapshots', label: 'Snapshots', icon: History, count: null },
     ...(projectId ? [{ id: 'Experiment Plan', label: 'Project Roadmap', icon: FlaskConical, count: null }] : []),
     ...(projectId ? [{ id: 'Hardware Estimator', label: 'Hardware & Cost', icon: Cpu, count: null }] : []),
+    ...(projectId ? [{ id: 'Project Alerts', label: 'Alerts', icon: Bell, count: null }] : []),
     ...(auth.user && projectId ? [{ id: 'Collaboration', label: 'Collaboration', icon: Users, count: null }] : [])
   ];
 
@@ -443,6 +446,8 @@ function App() {
               <ExperimentPlanTab projectId={projectId} project={form} analysis={data} />
             ) : tab === 'Hardware Estimator' && projectId ? (
               <HardwareEstimatorTab projectId={projectId} />
+            ) : tab === 'Project Alerts' && projectId ? (
+              <ProjectAlertsTab key={projectId} projectId={projectId} project={form} />
             ) : tab === 'Evidence' ? (
               <EvidenceTab providerStatus={data?.api_status || {}} />
             ) : tab === 'Snapshots' ? (

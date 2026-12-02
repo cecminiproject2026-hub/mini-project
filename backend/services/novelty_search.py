@@ -191,10 +191,14 @@ def _provider_search(query, limit):
         }
 
 
+def search_patents(query, limit=15):
+    return _provider_search(query, limit)
+
+
 def search_novelty_sources(project, limit=15, academic_search=None):
     query = build_search_query(project)
     query_tokens = _tokens(query)
-    patents, provider_status = _provider_search(query, limit)
+    patents, provider_status = search_patents(query, limit)
 
     academic_search = academic_search or search_papers
     papers, academic_status = academic_search(query, limit=limit)

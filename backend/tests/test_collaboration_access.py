@@ -107,6 +107,31 @@ class ProjectPrivacyTests(unittest.TestCase):
         self.assertEqual([response.status_code for response in responses], [403, 403, 403])
         self.assertTrue(all(response.json['error']['code'] == 'forbidden' for response in responses))
 
+    @patch('app._project_membership')
+    @patch('app._current_user')
+    def test_viewers_cannot_mutate_or_test_project_alerts(self, current_user, membership):
+        current_user.return_value = {'id': 8, 'email': 'viewer@example.test'}
+        membership.return_value = {'role': 'viewer', 'sharing_enabled': True}
+        with self.client.session_transaction() as browser_session:
+            browser_session['csrf_token'] = 'test-csrf-token'
+        headers = {'X-CSRF-Token': 'test-csrf-token'}
+        responses = [
+            self.client.post(
+                '/api/projects/41/alerts',
+                json={'query': 'crop disease', 'source_type': 'papers'},
+                headers=headers,
+            ),
+            self.client.put(
+                '/api/projects/41/alerts/12',
+                json={'status': 'paused'},
+                headers=headers,
+            ),
+            self.client.post('/api/projects/41/alerts/12/test', headers=headers),
+            self.client.delete('/api/projects/41/alerts/12', headers=headers),
+        ]
+        self.assertEqual([response.status_code for response in responses], [403, 403, 403, 403])
+        self.assertTrue(all(response.json['error']['code'] == 'forbidden' for response in responses))
+
 
 if __name__ == '__main__':
     unittest.main()

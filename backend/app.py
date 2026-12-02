@@ -59,6 +59,11 @@ from services.workload_estimator import (
     EstimatorConfigurationError,
     estimate_workload,
 )
+from services.alert_subscriptions import (
+    alert_provider_options,
+    process_alert,
+    validate_alert_input,
+)
 
 app = Flask(__name__)
 app.config.from_object(Config)
@@ -222,6 +227,8 @@ def enforce_project_privacy():
             if '/hardware-scenarios' in path and request.method in {'POST', 'DELETE'}:
                 role_required = {'owner', 'student', 'advisor'}
             elif '/hardware-estimates' in path and request.method == 'POST':
+                role_required = {'owner', 'student', 'advisor'}
+            elif '/alerts' in path and request.method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
                 role_required = {'owner', 'student', 'advisor'}
             elif (
                 (request.method == 'DELETE' and '/repository-references' not in path)
@@ -3070,6 +3077,320 @@ def delete_hardware_scenario(project_id, scenario_id):
             connection.rollback()
         logger.exception('Could not delete hardware scenario')
         return _error('hardware_scenario_delete_failed', 'Hardware scenario could not be deleted.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+def _project_alert_response(row):
+    return {
+        'id': row['id'],
+        'project_id': row['project_id'],
+        'query': row['query_text'],
+        'source_type': row['source_type'],
+        'source_provider': row['source_provider'],
+        'search_period_hours': row['search_period_hours'],
+        'delivery_channel': row['delivery_channel'],
+        'status': row['status'],
+        'last_checked_at': _serialize_datetime(row['last_checked_at']),
+        'next_run_at': _serialize_datetime(row['next_run_at']),
+        'last_search_status': _json_value(row['last_search_status']) or {},
+        'last_error': row['last_error'],
+        'created_at': _serialize_datetime(row['created_at']),
+        'updated_at': _serialize_datetime(row['updated_at']),
+    }
+
+
+def _project_alert_notification_response(row):
+    return {
+        'id': row['id'],
+        'alert_id': row['alert_id'],
+        'alert_query': row['query_text'],
+        'source_type': row['source_type'],
+        'source_provider': row['source_provider'],
+        'external_id': row['external_id'],
+        'title': row['title'],
+        'url': row['source_url'],
+        'summary': row['summary'],
+        'published_at': row['published_at'],
+        'payload': _json_value(row['payload']) or {},
+        'delivery_channel': row['delivery_channel'],
+        'delivery_status': row['delivery_status'],
+        'delivery_error': row['delivery_error'],
+        'attempt_count': row['attempt_count'],
+        'read_at': _serialize_datetime(row['read_at']),
+        'created_at': _serialize_datetime(row['created_at']),
+        'delivered_at': _serialize_datetime(row['delivered_at']),
+    }
+
+
+@app.get('/api/projects/<int:project_id>/alerts/providers')
+def project_alert_providers(project_id):
+    return jsonify({
+        'providers': alert_provider_options(),
+        'delivery_channels': [
+            {'id': 'in_app', 'label': 'In-app notification', 'available': True},
+            {
+                'id': 'email',
+                'label': 'Email',
+                'available': bool(Config.SMTP_HOST and Config.SMTP_FROM),
+            },
+        ],
+    })
+
+
+@app.get('/api/projects/<int:project_id>/alerts')
+def list_project_alerts(project_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT id, project_id, query_text, source_type, source_provider, search_period_hours, '
+            'delivery_channel, status, last_checked_at, next_run_at, last_search_status, last_error, '
+            'created_at, updated_at FROM project_alert_subscriptions '
+            'WHERE project_id=%s AND user_id=%s ORDER BY created_at DESC, id DESC',
+            (project_id, g.current_user['id']),
+        )
+        return jsonify({'alerts': [_project_alert_response(row) for row in cursor.fetchall()]})
+    except mysql.connector.Error:
+        logger.exception('Could not load project alert subscriptions')
+        return _error('alerts_unavailable', 'Alert subscriptions could not be loaded.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.post('/api/projects/<int:project_id>/alerts')
+def create_project_alert(project_id):
+    body = request.get_json(silent=True)
+    alert, error = validate_alert_input(body)
+    if error:
+        return _error('validation_error', error, 400)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'INSERT INTO project_alert_subscriptions '
+            '(project_id, user_id, query_text, source_type, source_provider, search_period_hours, '
+            'delivery_channel, status, next_run_at) '
+            'VALUES(%s, %s, %s, %s, %s, %s, %s, %s, '
+            'IF(%s=%s, UTC_TIMESTAMP(), NULL))',
+            (
+                project_id,
+                g.current_user['id'],
+                alert['query'],
+                alert['source_type'],
+                alert['source_provider'],
+                alert['search_period_hours'],
+                alert['delivery_channel'],
+                alert['status'],
+                alert['status'],
+                'active',
+            ),
+        )
+        alert_id = cursor.lastrowid
+        cursor.execute(
+            'SELECT id, project_id, query_text, source_type, source_provider, search_period_hours, '
+            'delivery_channel, status, last_checked_at, next_run_at, last_search_status, last_error, '
+            'created_at, updated_at FROM project_alert_subscriptions WHERE id=%s AND project_id=%s',
+            (alert_id, project_id),
+        )
+        row = cursor.fetchone()
+        connection.commit()
+        return jsonify({'alert': _project_alert_response(row)}), 201
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not create project alert subscription')
+        return _error('alert_create_failed', 'Alert subscription could not be created.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.put('/api/projects/<int:project_id>/alerts/<int:alert_id>')
+def update_project_alert(project_id, alert_id):
+    body = request.get_json(silent=True)
+    if not _is_object(body):
+        return _error('validation_error', 'Request body must be a JSON object.', 400)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT query_text, source_type, search_period_hours, delivery_channel, status '
+            'FROM project_alert_subscriptions WHERE id=%s AND project_id=%s AND user_id=%s',
+            (alert_id, project_id, g.current_user['id']),
+        )
+        existing = cursor.fetchone()
+        if not existing:
+            return _error('not_found', 'Alert subscription not found.', 404)
+        candidate = {
+            'query': body.get('query', existing['query_text']),
+            'source_type': body.get('source_type', existing['source_type']),
+            'search_period_hours': body.get('search_period_hours', existing['search_period_hours']),
+            'delivery_channel': body.get('delivery_channel', existing['delivery_channel']),
+            'status': body.get('status', existing['status']),
+        }
+        alert, error = validate_alert_input(
+            candidate,
+            require_available=candidate['source_type'] != existing['source_type'],
+            require_delivery_available=(
+                candidate['delivery_channel'] != existing['delivery_channel']
+                and candidate['delivery_channel'] == 'email'
+            ),
+        )
+        if error:
+            return _error('validation_error', error, 400)
+        cursor.execute(
+            'UPDATE project_alert_subscriptions SET query_text=%s, source_type=%s, source_provider=%s, '
+            'search_period_hours=%s, delivery_channel=%s, status=%s, '
+            'next_run_at=IF(%s=%s, UTC_TIMESTAMP(), NULL) '
+            'WHERE id=%s AND project_id=%s AND user_id=%s',
+            (
+                alert['query'],
+                alert['source_type'],
+                alert['source_provider'],
+                alert['search_period_hours'],
+                alert['delivery_channel'],
+                alert['status'],
+                alert['status'],
+                'active',
+                alert_id,
+                project_id,
+                g.current_user['id'],
+            ),
+        )
+        cursor.execute(
+            'SELECT id, project_id, query_text, source_type, source_provider, search_period_hours, '
+            'delivery_channel, status, last_checked_at, next_run_at, last_search_status, last_error, '
+            'created_at, updated_at FROM project_alert_subscriptions WHERE id=%s AND project_id=%s '
+            'AND user_id=%s',
+            (alert_id, project_id, g.current_user['id']),
+        )
+        row = cursor.fetchone()
+        connection.commit()
+        return jsonify({'alert': _project_alert_response(row)})
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not update project alert subscription')
+        return _error('alert_update_failed', 'Alert subscription could not be updated.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.delete('/api/projects/<int:project_id>/alerts/<int:alert_id>')
+def delete_project_alert(project_id, alert_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor()
+        cursor.execute(
+            'DELETE FROM project_alert_subscriptions WHERE id=%s AND project_id=%s AND user_id=%s',
+            (alert_id, project_id, g.current_user['id']),
+        )
+        if cursor.rowcount == 0:
+            return _error('not_found', 'Alert subscription not found.', 404)
+        connection.commit()
+        return jsonify({'deleted': True})
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not delete project alert subscription')
+        return _error('alert_delete_failed', 'Alert subscription could not be deleted.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.post('/api/projects/<int:project_id>/alerts/<int:alert_id>/test')
+def test_project_alert(project_id, alert_id):
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT a.*, u.email AS recipient_email, p.title AS project_title '
+            'FROM project_alert_subscriptions a JOIN users u ON u.id=a.user_id '
+            'JOIN projects p ON p.id=a.project_id '
+            'WHERE a.id=%s AND a.project_id=%s AND a.user_id=%s',
+            (alert_id, project_id, g.current_user['id']),
+        )
+        alert = cursor.fetchone()
+        if not alert:
+            return _error('not_found', 'Alert subscription not found.', 404)
+        result = process_alert(connection, alert)
+        return jsonify({'result': result})
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not test project alert')
+        return _error('alert_test_failed', 'Alert test could not be completed.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
+
+
+@app.get('/api/projects/<int:project_id>/alerts/notifications')
+def list_project_alert_notifications(project_id):
+    alert_id = request.args.get('alert_id')
+    if alert_id is not None:
+        try:
+            alert_id = int(alert_id)
+        except ValueError:
+            return _error('validation_error', 'alert_id must be a positive integer.', 400)
+        if alert_id < 1:
+            return _error('validation_error', 'alert_id must be a positive integer.', 400)
+    try:
+        limit = int(request.args.get('limit', '50'))
+    except ValueError:
+        return _error('validation_error', 'limit must be an integer from 1 to 100.', 400)
+    if not 1 <= limit <= 100:
+        return _error('validation_error', 'limit must be an integer from 1 to 100.', 400)
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT n.id, n.alert_id, a.query_text, n.source_type, n.source_provider, n.external_id, '
+            'n.title, n.source_url, n.summary, n.published_at, n.payload, n.delivery_channel, '
+            'n.delivery_status, n.delivery_error, n.attempt_count, n.read_at, n.created_at, n.delivered_at '
+            'FROM project_alert_notifications n JOIN project_alert_subscriptions a ON a.id=n.alert_id '
+            'WHERE n.project_id=%s AND n.user_id=%s AND (%s IS NULL OR n.alert_id=%s) '
+            'ORDER BY n.created_at DESC, n.id DESC LIMIT %s',
+            (project_id, g.current_user['id'], alert_id, alert_id, limit),
+        )
+        return jsonify({
+            'notifications': [
+                _project_alert_notification_response(row)
+                for row in cursor.fetchall()
+            ],
+        })
+    except mysql.connector.Error:
+        logger.exception('Could not load project alert notifications')
+        return _error('alert_notifications_unavailable', 'Notification records could not be loaded.', 503)
     finally:
         if cursor:
             cursor.close()

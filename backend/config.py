@@ -26,4 +26,6 @@ class Config:
   'HARDWARE_ESTIMATOR_CONFIG',
   os.path.join(os.path.dirname(__file__),'data','hardware_estimator_reference.json'),
  )
+ ALERT_DEFAULT_SEARCH_PERIOD_HOURS=int(os.getenv('ALERT_DEFAULT_SEARCH_PERIOD_HOURS','24'))
+ ALERT_WORKER_POLL_SECONDS=int(os.getenv('ALERT_WORKER_POLL_SECONDS','60'))
  MYSQL={k:os.getenv('MYSQL_'+k,v) for k,v in [('HOST','localhost'),('PORT','3306'),('USER','root'),('PASSWORD',''),('DATABASE','student_research')]}
