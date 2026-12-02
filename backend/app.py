@@ -1,23 +1,14 @@
-<<<<<<< Updated upstream
-from datetime import datetime, timezone
-import hashlib
-import io
-import json
-
-from flask import Flask, request, jsonify, make_response
-=======
 import io
 import json
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+import hashlib
 
 from flask import Flask, jsonify, make_response, request
->>>>>>> Stashed changes
 from flask_cors import CORS
 import mysql.connector
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
-<<<<<<< Updated upstream
 from werkzeug.exceptions import RequestEntityTooLarge
 from config import Config
 from services.analysis import analyze
@@ -38,29 +29,19 @@ from services.evaluation import (
     validate_evaluation_evidence,
 )
 from services.recommendations import generate_recommendations
+from services.novelty_search import search_novelty_sources
 
 app = Flask(__name__)
 app.config.from_object(Config)
 app.config['MAX_CONTENT_LENGTH'] = MAX_DOCUMENT_BYTES + 1024 * 1024
 CORS(app, origins=Config.CORS_ORIGINS.split(','))
-=======
-
-from config import Config
-from services.analysis import analyze
-
-
-app = Flask(__name__)
-app.config.from_object(Config)
-CORS(app, origins=Config.CORS_ORIGINS.split(','))
 logger = logging.getLogger(__name__)
->>>>>>> Stashed changes
 
 
 def db():
     return mysql.connector.connect(**Config.MYSQL)
 
 
-<<<<<<< Updated upstream
 # Demo records are process-local and are used only when the MySQL connection fails.
 _demo_snapshots = []
 _demo_sources = {}
@@ -773,7 +754,6 @@ def _error_response(code, message, status, details=None):
     return _error(code, message, status, details)
 
 
-=======
 def _json_value(value):
     if isinstance(value, str):
         try:
@@ -859,13 +839,11 @@ def _snapshot_error(error, status=503):
     return jsonify({'error': error}), status
 
 
->>>>>>> Stashed changes
 @app.get('/api/health')
 def health():
     return jsonify({'status': 'ok'})
 
 
-<<<<<<< Updated upstream
 @app.get('/api/project-snapshots')
 def get_project_snapshots():
     """Returns {data: [{id, project_id, project, analysis, timestamp, version, claims}], mode}."""
@@ -1173,17 +1151,10 @@ def verify_claim():
 @app.get('/api/claims/verifications/<int:verification_id>')
 def get_claim_verification(verification_id):
     """Returns a stored verification and its location-bearing evidence passages."""
-=======
-@app.get('/api/projects')
-def list_projects():
-    connection = None
-    cursor = None
->>>>>>> Stashed changes
     try:
         connection = db()
         cursor = connection.cursor(dictionary=True)
         cursor.execute(
-<<<<<<< Updated upstream
             'SELECT id, claim_text, category, verification_status, confidence, rationale, methodology, '
             'duplicate_citations_removed, created_at FROM claim_verifications WHERE id=%s',
             (verification_id,),
@@ -1762,7 +1733,16 @@ def get_recommendation_decisions(recommendation_id):
         return jsonify({'data': decisions, 'mode': 'mysql'})
     except mysql.connector.Error:
         return _error('not_found', 'Recommendation not found', 404)
-=======
+
+
+@app.get('/api/projects')
+def list_projects():
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
             'SELECT p.id, p.title, p.description, p.domain, p.technologies, p.project_level, '
             'p.created_at, s.id AS latest_snapshot_id, s.version AS latest_snapshot_version, '
             's.mode AS latest_snapshot_mode '
@@ -1808,7 +1788,7 @@ def get_project(project_id):
         )
         row = cursor.fetchone()
         if not row:
-            return jsonify({'error': 'Project not found'}), 404
+            return _error('not_found', 'Project not found', 404)
         project = {
             'id': row['id'],
             'title': row['title'],
@@ -1832,100 +1812,71 @@ def get_project(project_id):
             cursor.close()
         if connection:
             connection.close()
->>>>>>> Stashed changes
 
 
 @app.post('/api/project/analyze')
 def project_analyze():
-<<<<<<< Updated upstream
-    """Accepts optional evidence IDs; recommendations retain feature/why/problem/difficulty and add
-    resources, source_papers, supporting_evidence_ids, evidence_status, confidence methodology and rationale.
-    States are inferred, partially_verified or evidence_supported; persistence mode is reported.
-    """
-    d = request.get_json(silent=True)
-    if not _is_object(d):
+    data = request.get_json(silent=True)
+    if not _is_object(data):
         return _error('validation_error', 'Request body must be a JSON object', 400)
-    title, error = _required_text(d, 'title', 500)
+    title, error = _required_text(data, 'title', 500)
     if error:
         return _error('validation_error', error, 400)
-    description, error = _required_text(d, 'description')
+    description, error = _required_text(data, 'description')
     if error:
         return _error('validation_error', error, 400)
-    d = {**d, 'title': title, 'description': description}
-    metric_evidence, error = validate_evaluation_evidence(d.get('evaluation_evidence'))
+    metric_evidence, error = validate_evaluation_evidence(data.get('evaluation_evidence'))
     if error:
         return _error('validation_error', error, 400)
     recommendation_evidence_ids, error = _validate_recommendation_evidence_ids(
-        d.get('recommendation_evidence_ids')
+        data.get('recommendation_evidence_ids')
     )
     if error:
         return _error('validation_error', error, 400)
-    evidence_records = _load_evaluation_records(metric_evidence)
-    recommendation_evidence = _load_recommendation_evidence(recommendation_evidence_ids)
-    result = analyze(d)
-    result['innovations'] = generate_recommendations(
-        result.get('limitations', []),
-        result.get('research_gaps', []),
-        recommendation_evidence,
-    )
-    result['recommendations'] = result['innovations']
-    result.update(calculate_evaluation(metric_evidence, evidence_records))
-    result['project'] = {k: d.get(k) for k in ['title', 'description', 'domain', 'technologies', 'project_level']}
-    try:
-        conn = db()
-        cur = conn.cursor()
-        cur.execute(
-            'INSERT INTO projects(title,description,domain,technologies,project_level) VALUES(%s,%s,%s,%s,%s)',
-            (d['title'], d['description'], d.get('domain'), json.dumps(d.get('technologies', [])), d.get('project_level')),
-        )
-        result['project_id'] = cur.lastrowid
-        conn.commit()
-        cur.close()
-        conn.close()
-    except Exception:
-        result['persistence'] = 'Database unavailable; analysis returned without saving.'
-    result['recommendation_persistence'] = _persist_recommendations(
-        result['innovations'],
-        result.get('project_id'),
-        title,
-    )
-    return jsonify(result)
-=======
-    data = request.get_json(silent=True) or {}
-    if not isinstance(data, dict):
-        return jsonify({'error': 'Request body must be a JSON object'}), 400
-    title = data.get('title')
-    description = data.get('description')
-    if not isinstance(title, str) or not title.strip() or not isinstance(description, str) or not description.strip():
-        return jsonify({'error': 'Title and description are required'}), 400
+    if 'technologies' in data and not isinstance(data['technologies'], list):
+        return _error('validation_error', 'technologies must be a list', 400)
 
     project_data = {
-        'title': title.strip(),
-        'description': description.strip(),
+        'title': title,
+        'description': description,
         'domain': data.get('domain'),
         'technologies': data.get('technologies') or [],
         'project_level': data.get('project_level'),
     }
-    if not isinstance(project_data['technologies'], list):
-        return jsonify({'error': 'Technologies must be a list'}), 400
+    if len(project_data['technologies']) > 100:
+        return _error('validation_error', 'technologies must contain 100 items or fewer', 400)
 
     project_id = data.get('project_id')
     if project_id is not None:
         try:
+            if isinstance(project_id, bool):
+                raise ValueError
             project_id = int(project_id)
             if project_id < 1:
                 raise ValueError
         except (TypeError, ValueError):
-            return jsonify({'error': 'project_id must be a positive integer'}), 400
+            return _error('validation_error', 'project_id must be a positive integer', 400)
 
     try:
         analysis = analyze(project_data)
     except Exception:
         logger.exception('Project analysis failed')
-        return jsonify({'error': 'Project analysis failed. Please try again.'}), 502
+        return _error('analysis_failed', 'Project analysis failed. Please try again.', 502)
+
+    evidence_records = _load_evaluation_records(metric_evidence)
+    recommendation_evidence = _load_recommendation_evidence(recommendation_evidence_ids)
+    analysis['innovations'] = generate_recommendations(
+        analysis.get('limitations', []),
+        analysis.get('research_gaps', []),
+        recommendation_evidence,
+    )
+    analysis['recommendations'] = analysis['innovations']
+    analysis.update(calculate_evaluation(metric_evidence, evidence_records))
+    analysis['project'] = project_data
 
     source_status = _source_status(analysis)
     dataset_status = _dataset_status()
+    analysis['project'] = project_data
     connection = None
     cursor = None
     try:
@@ -1968,7 +1919,6 @@ def project_analyze():
             (project_id,),
         )
         version = cursor.fetchone()['next_version']
-        analysis['project'] = project_data
         analysis['project_id'] = project_id
         analysis['analysis_mode'] = 'live'
         analysis['source_status'] = source_status
@@ -1992,14 +1942,31 @@ def project_analyze():
         analysis.update({
             'snapshot_id': snapshot_id,
             'snapshot_version': version,
-            'snapshot_created_at': datetime.utcnow().isoformat() + 'Z',
+            'snapshot_created_at': datetime.now(timezone.utc).isoformat(),
         })
+        analysis['recommendation_persistence'] = _persist_recommendations(
+            analysis['innovations'],
+            project_id,
+            title,
+        )
+        return jsonify(analysis)
+    except mysql.connector.Error:
+        if connection:
+            connection.rollback()
+        analysis['persistence'] = 'Database unavailable; analysis returned without saving.'
+        analysis['recommendation_persistence'] = _persist_recommendations(
+            analysis['innovations'],
+            project_id,
+            title,
+        )
         return jsonify(analysis)
     except Exception:
         if connection:
             connection.rollback()
         logger.exception('Analysis succeeded but snapshot persistence failed')
-        return jsonify({'error': 'Analysis could not be saved as a snapshot. Check database availability and try again.'}), 503
+        return jsonify({
+            'error': 'Analysis could not be saved as a snapshot. Check database availability and try again.'
+        }), 503
     finally:
         if cursor:
             cursor.close()
@@ -2269,7 +2236,6 @@ def export_snapshot(project_id, snapshot_id):
             connection.close()
 
 
->>>>>>> Stashed changes
 @app.get('/api/research/search')
 def search():
     from services.paper_search import search_papers
@@ -2279,6 +2245,44 @@ def search():
         return jsonify({'error': 'q is required'}), 400
     papers, errors = search_papers(query)
     return jsonify({'papers': papers, 'errors': errors})
+
+
+@app.post('/api/novelty/search')
+def novelty_search():
+    """Searches academic and configured patent sources as a novelty-search aid."""
+    data = request.get_json(silent=True)
+    if not _is_object(data):
+        return _error('validation_error', 'Request body must be a JSON object', 400)
+    title, error = _required_text(data, 'title', 500)
+    if error:
+        return _error('validation_error', error, 400)
+    description, error = _required_text(data, 'description', 5000)
+    if error:
+        return _error('validation_error', error, 400)
+    domain = data.get('domain', '')
+    if not isinstance(domain, str) or len(domain) > 200:
+        return _error('validation_error', 'domain must be a string of 200 characters or fewer', 400)
+    technologies = data.get('technologies', [])
+    if (
+        not isinstance(technologies, list) or len(technologies) > 100 or
+        any(not isinstance(item, str) or not item.strip() or len(item) > 120 for item in technologies)
+    ):
+        return _error(
+            'validation_error',
+            'technologies must be a list of up to 100 non-empty strings, each 120 characters or fewer',
+            400,
+        )
+    try:
+        result = search_novelty_sources({
+            'title': title,
+            'description': description,
+            'domain': domain.strip(),
+            'technologies': [item.strip() for item in technologies],
+        })
+    except Exception:
+        logger.exception('Novelty search failed')
+        return _error('novelty_search_failed', 'Novelty search could not be completed', 502)
+    return jsonify({'data': result})
 
 
 @app.get('/api/datasets/search')
