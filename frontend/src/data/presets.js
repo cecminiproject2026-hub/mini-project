@@ -25,6 +25,22 @@ const unavailableEvaluation = () => {
   };
 };
 
+const hypothesisGap = (gap) => ({
+  ...gap,
+  confidence_score: 0.3,
+  confidence_level: 'low',
+  confidence_methodology: 'Demo hypothesis with no reviewed evidence assigned; confidence is not a probability.',
+  supporting_evidence_ids: [],
+  contradicting_evidence_ids: [],
+  evidence_status: 'absent',
+  alternative_interpretations: [
+    'The apparent gap may reflect information missing from abstracts rather than absence of work in full papers.',
+    'Related work may address the same problem using different terminology or in a neighboring research domain.'
+  ],
+  hypothesis_only: true,
+  label: 'Hypothesis only'
+});
+
 export const PRESET_PROJECTS = [
   {
     id: 'waste-segregation',
@@ -135,16 +151,16 @@ export const PRESET_PROJECTS = [
         { theme: 'real-world validation', type: 'AI-identified possible limitation', evidence: 'Phrase "real-world" detected in retrieved abstracts; verify in full text.' }
       ],
       research_gaps: [
-        {
+        hypothesisGap({
           title: 'Robust Occlusion & Degraded Condition Detection on Edge Devices',
           description: 'Investigate whether quantized neural networks can maintain high classification F1-scores under heavy item occlusion, soiled surfaces, and variable conveyor speeds without cloud round-trip latency.',
           basis: 'Synthesized from retrieved papers noting failure under uncalibrated illumination and overlapping recyclable items.'
-        },
-        {
+        }),
+        hypothesisGap({
           title: 'Multi-Modal Sensor Fusion for Non-Visual Material Identification',
           description: 'Most existing works rely strictly on standard RGB sensors. Integrating near-infrared (NIR) or acoustic sensing could reliably distinguish transparent PET plastic from PVC.',
           basis: 'Literature review shows pure vision struggles with transparent polymers of identical visual reflection.'
-        }
+        })
       ],
       innovations: [
         {
@@ -234,11 +250,11 @@ export const PRESET_PROJECTS = [
         { theme: 'real-world validation', type: 'AI-identified possible limitation', evidence: 'Phrase "real-world" detected in retrieved abstracts; verify in full text.' }
       ],
       research_gaps: [
-        {
+        hypothesisGap({
           title: 'Motion Artifact Rejection Without Loss of Beat Morphology',
           description: 'Explore adaptive filtering coupled with IMU accelerometer signals to cancel out motion noise before 1D-CNN classification.',
           basis: 'Retrieved literature reveals motion noise as the primary source of false alarms in ambulatory cardiac telemetry.'
-        }
+        })
       ],
       innovations: [
         {
@@ -299,11 +315,11 @@ export const PRESET_PROJECTS = [
         { theme: 'computational cost', type: 'AI-identified possible limitation', evidence: 'Aggregator communication and gradient verification cost.' }
       ],
       research_gaps: [
-        {
+        hypothesisGap({
           title: 'Byzantine-Robust Aggregation Under Malicious Node Poisoning',
           description: 'Investigate defenses against malicious edge nodes injecting corrupted gradient vectors to blind the anomaly detector.',
           basis: 'Synthesized from distributed threat models in federated security literature.'
-        }
+        })
       ],
       innovations: [
         {

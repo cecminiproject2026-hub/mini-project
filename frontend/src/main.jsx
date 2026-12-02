@@ -485,7 +485,19 @@ function App() {
                 )}
 
                 {tab === 'Research Gaps' && (
-                  <GapsTab gaps={data.research_gaps} setTab={setTab} />
+                  <GapsTab
+                    gaps={data.research_gaps}
+                    setTab={setTab}
+                    snapshotId={activeSnapshot?.id || data.snapshot_id}
+                    onGapReviewed={(gapId, review) => setData((current) => ({
+                      ...current,
+                      research_gaps: (current?.research_gaps || []).map((gap) => (
+                        gap.gap_id === gapId
+                          ? { ...gap, review_status: review.decision, review_reason: review.reason }
+                          : gap
+                      ))
+                    }))}
+                  />
                 )}
 
                 {tab === 'Innovation' && (

@@ -1,6 +1,7 @@
 import io
 import json
 import logging
+import re
 from datetime import date, datetime, timezone
 import hashlib
 
@@ -11,7 +12,11 @@ from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 from werkzeug.exceptions import RequestEntityTooLarge
 from config import Config
-from services.analysis import analyze
+from services.analysis import (
+    analyze,
+    apply_research_gap_evidence,
+    prepare_research_gaps,
+)
 from services.claim_verification import (
     METHODOLOGY as CLAIM_VERIFICATION_METHODOLOGY,
     citation_identity,
@@ -49,6 +54,7 @@ _demo_sources = {}
 _demo_evidence = []
 _demo_verifications = []
 _demo_evidence_reviews = []
+_demo_gap_reviews = []
 _demo_recommendations = {}
 _demo_recommendation_decisions = []
 _demo_documents = {}
@@ -56,7 +62,7 @@ _demo_paper_reviews = {}
 _demo_ids = {
     'snapshot': 0, 'source': 0, 'evidence': 0, 'claim': 0,
     'verification': 0, 'review': 0, 'recommendation': 0,
-    'recommendation_decision': 0, 'paper_review': 0,
+    'recommendation_decision': 0, 'paper_review': 0, 'gap_review': 0,
 }
 _demo_document_id = 0
 
@@ -822,6 +828,29 @@ def _load_snapshot(cursor, project_id, snapshot_id):
         'source_status': _json_value(row['source_status']) or {},
         'dataset_status': _json_value(row['dataset_status']) or {},
     })
+    research_gaps = analysis.get('research_gaps')
+    if not isinstance(research_gaps, list):
+        research_gaps = []
+    gap_ids = [
+        gap.get('gap_id')
+        for gap in research_gaps
+        if isinstance(gap, dict) and gap.get('gap_id')
+    ]
+    if gap_ids:
+        cursor.execute(
+            'SELECT gap_id, decision, reason, created_at FROM research_gap_reviews '
+            'WHERE snapshot_id=%s ORDER BY created_at DESC, id DESC',
+            (row['id'],),
+        )
+        latest_reviews = {}
+        for review in cursor.fetchall():
+            latest_reviews.setdefault(review['gap_id'], review)
+        for gap in research_gaps:
+            review = latest_reviews.get(gap.get('gap_id'))
+            if review:
+                gap['review_status'] = review['decision']
+                gap['review_reason'] = review['reason']
+                gap['reviewed_at'] = _serialize_datetime(review['created_at'])
     return {
         'id': row['id'],
         'project_id': row['project_id'],
@@ -1683,6 +1712,29 @@ def _validate_recommendation_evidence_ids(value):
     return value, None
 
 
+def _validate_research_gap_evidence(value):
+    if value is None:
+        return [], None
+    if not isinstance(value, list) or len(value) > 50:
+        return None, 'research_gap_evidence must be an array of at most 50 items'
+    assignments = []
+    seen_ids = set()
+    for index, item in enumerate(value):
+        if not _is_object(item):
+            return None, f'research_gap_evidence[{index}] must be an object'
+        evidence_id = item.get('evidence_id')
+        if type(evidence_id) is not int or evidence_id < 1:
+            return None, f'research_gap_evidence[{index}].evidence_id must be a positive integer'
+        if evidence_id in seen_ids:
+            return None, f'research_gap_evidence contains duplicate evidence ID {evidence_id}'
+        stance = item.get('stance')
+        if not isinstance(stance, str) or stance not in {'supports', 'contradicts'}:
+            return None, f'research_gap_evidence[{index}].stance must be supports or contradicts'
+        seen_ids.add(evidence_id)
+        assignments.append({'evidence_id': evidence_id, 'stance': stance})
+    return assignments, None
+
+
 def _demo_recommendation_evidence(evidence_ids):
     latest_reviews = {}
     for review in reversed(_demo_evidence_reviews):
@@ -2063,6 +2115,11 @@ def project_analyze():
     )
     if error:
         return _error('validation_error', error, 400)
+    research_gap_evidence, error = _validate_research_gap_evidence(
+        data.get('research_gap_evidence')
+    )
+    if error:
+        return _error('validation_error', error, 400)
     if 'technologies' in data and not isinstance(data['technologies'], list):
         return _error('validation_error', 'technologies must be a list', 400)
 
@@ -2095,6 +2152,14 @@ def project_analyze():
 
     evidence_records = _load_evaluation_records(metric_evidence)
     recommendation_evidence = _load_recommendation_evidence(recommendation_evidence_ids)
+    gap_evidence_records = _load_evaluation_records({
+        'research_gap': research_gap_evidence,
+    })
+    apply_research_gap_evidence(
+        analysis.get('research_gaps', []),
+        research_gap_evidence,
+        gap_evidence_records,
+    )
     analysis['innovations'] = generate_recommendations(
         analysis.get('limitations', []),
         analysis.get('research_gaps', []),
@@ -2230,6 +2295,9 @@ def create_demo_snapshot():
         'technologies': technologies,
         'project_level': project_data.get('project_level'),
     }
+    analysis['research_gaps'] = prepare_research_gaps(
+        analysis.get('research_gaps', [])
+    )
     source_status = _source_status(analysis, mode='demo')
     dataset_status = {
         'status': 'not_searched',
@@ -2672,6 +2740,109 @@ def compare():
 @app.post('/api/project/evaluate')
 def derived():
     return project_analyze()
+
+
+@app.post('/api/research/gaps/<string:gap_id>/review')
+def review_research_gap(gap_id):
+    if not re.fullmatch(r'gap-[a-f0-9]{24}', gap_id):
+        return _error('validation_error', 'gap_id is invalid', 400)
+    body = request.get_json(silent=True)
+    if not _is_object(body):
+        return _error('validation_error', 'Request body must be a JSON object', 400)
+    snapshot_id = body.get('snapshot_id')
+    if type(snapshot_id) is not int or snapshot_id < 1:
+        return _error('validation_error', 'snapshot_id must be a positive integer', 400)
+    decision = body.get('decision')
+    if not isinstance(decision, str) or decision not in {'confirm', 'reject'}:
+        return _error('validation_error', 'decision must be confirm or reject', 400)
+    reason, error = _required_text(body, 'reason', 2000)
+    if error:
+        return _error('validation_error', error, 400)
+
+    stored_decision = 'confirmed' if decision == 'confirm' else 'rejected'
+    created_at = datetime.now(timezone.utc).isoformat()
+    connection = None
+    cursor = None
+    try:
+        connection = db()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            'SELECT id, snapshot_data FROM project_analysis_snapshots WHERE id=%s',
+            (snapshot_id,),
+        )
+        snapshot = cursor.fetchone()
+        if not snapshot:
+            return _error('not_found', 'Snapshot not found', 404)
+        snapshot_data = _json_value(snapshot['snapshot_data']) or {}
+        analysis = snapshot_data.get('analysis') or {}
+        snapshot_gaps = analysis.get('research_gaps')
+        if not isinstance(snapshot_gaps, list) or not any(
+            isinstance(gap, dict) and gap.get('gap_id') == gap_id
+            for gap in snapshot_gaps
+        ):
+            return _error('not_found', 'Research gap not found in this snapshot', 404)
+        cursor.execute(
+            'INSERT INTO research_gap_reviews(snapshot_id, gap_id, decision, reason) '
+            'VALUES(%s, %s, %s, %s)',
+            (snapshot_id, gap_id, stored_decision, reason),
+        )
+        review_id = cursor.lastrowid
+        connection.commit()
+        review = {
+            'id': review_id,
+            'snapshot_id': snapshot_id,
+            'gap_id': gap_id,
+            'decision': stored_decision,
+            'reason': reason,
+            'created_at': created_at,
+        }
+        return jsonify({'data': review, 'mode': 'mysql'}), 201
+    except mysql.connector.Error:
+        if connection is not None:
+            connection.rollback()
+            logger.exception('Could not persist research-gap review')
+            return _error('review_failed', 'Could not save the research-gap review.', 503)
+        snapshot = next(
+            (item for item in _demo_snapshots if item.get('id') == snapshot_id),
+            None,
+        )
+        if snapshot is None:
+            return _error(
+                'database_unavailable',
+                'Database is unavailable and this snapshot is not in the demo store.',
+                503,
+            )
+        snapshot_gaps = (snapshot.get('analysis') or {}).get('research_gaps')
+        if not isinstance(snapshot_gaps, list) or not any(
+            isinstance(gap, dict) and gap.get('gap_id') == gap_id
+            for gap in snapshot_gaps
+        ):
+            return _error('not_found', 'Research gap snapshot not found', 404)
+        review = {
+            'id': _next_demo_id('gap_review'),
+            'snapshot_id': snapshot_id,
+            'gap_id': gap_id,
+            'decision': stored_decision,
+            'reason': reason,
+            'created_at': created_at,
+        }
+        _demo_gap_reviews.append(review)
+        for gap in snapshot_gaps:
+            if gap.get('gap_id') == gap_id:
+                gap['review_status'] = stored_decision
+                gap['review_reason'] = reason
+                gap['reviewed_at'] = created_at
+        return jsonify({'data': review, 'mode': 'demo'}), 201
+    except Exception:
+        if connection:
+            connection.rollback()
+        logger.exception('Could not review research gap')
+        return _error('review_failed', 'Could not save the research-gap review.', 503)
+    finally:
+        if cursor:
+            cursor.close()
+        if connection:
+            connection.close()
 
 
 @app.get('/api/project/report/<int:project_id>')

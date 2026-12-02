@@ -190,3 +190,14 @@ CREATE TABLE IF NOT EXISTS paper_reviews (
  INDEX idx_paper_reviews_document_created (document_id, created_at),
  FOREIGN KEY(document_id) REFERENCES ingested_documents(id) ON DELETE SET NULL
 );
+
+CREATE TABLE IF NOT EXISTS research_gap_reviews (
+ id BIGINT AUTO_INCREMENT PRIMARY KEY,
+ snapshot_id BIGINT NOT NULL,
+ gap_id VARCHAR(64) NOT NULL,
+ decision ENUM('confirmed', 'rejected') NOT NULL,
+ reason TEXT NOT NULL,
+ created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ INDEX idx_research_gap_reviews_history (snapshot_id, gap_id, created_at, id),
+ FOREIGN KEY(snapshot_id) REFERENCES project_analysis_snapshots(id) ON DELETE CASCADE
+);

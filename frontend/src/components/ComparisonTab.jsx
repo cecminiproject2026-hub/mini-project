@@ -12,18 +12,42 @@ export default function ComparisonTab({ comparison = [] }) {
       (item.title || '').toLowerCase().includes(q) ||
       (item.methodology || '').toLowerCase().includes(q) ||
       (item.dataset || '').toLowerCase().includes(q) ||
+      (item.metric || '').toLowerCase().includes(q) ||
+      (item.result || '').toLowerCase().includes(q) ||
       (item.limitations || '').toLowerCase().includes(q)
     );
   });
+  const renderField = (paper, field) => {
+    const value = paper[field];
+    const evidence = paper.field_evidence?.[field];
+    const unavailable = !value || value === 'Information unavailable';
+    const sourceLocation = evidence?.source_location
+      ?.map((location) => `${location.section}${location.page_number ? `, page ${location.page_number}` : ''}: ${location.quote}`)
+      .join('\n');
+    return (
+      <div title={sourceLocation || undefined}>
+        <span className={unavailable ? 'text-slate-400 italic' : 'font-medium'}>
+          {unavailable ? 'Unavailable in abstract' : value}
+        </span>
+        {evidence && (
+          <div className="mt-1 text-[10px] text-slate-400">
+            {evidence.status} · confidence {Math.round(evidence.confidence * 100)}%
+          </div>
+        )}
+      </div>
+    );
+  };
   const exportToCSV = () => {
-    const headers = ['Title', 'Year', 'Source', 'Methodology', 'Dataset', 'Limitations'];
+    const headers = ['Title', 'Year', 'Methodology', 'Dataset', 'Metric', 'Result', 'Limitation', 'Source'];
     const rows = filtered.map((p) => [
       `"${(p.title || '').replace(/"/g, '""')}"`,
       `"${p.year || ''}"`,
-      `"${p.source || ''}"`,
       `"${(p.methodology || 'Unavailable').replace(/"/g, '""')}"`,
       `"${(p.dataset || 'Unavailable').replace(/"/g, '""')}"`,
-      `"${(p.limitations || 'Unavailable').replace(/"/g, '""')}"`
+      `"${(p.metric || 'Unavailable').replace(/"/g, '""')}"`,
+      `"${(p.result || 'Unavailable').replace(/"/g, '""')}"`,
+      `"${(p.limitations || 'Unavailable').replace(/"/g, '""')}"`,
+      `"${p.source || ''} ${p.url || p.doi || ''}"`
     ]);
 
     const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
@@ -85,6 +109,8 @@ export default function ComparisonTab({ comparison = [] }) {
               <th className="p-3.5 min-w-[70px]">Year</th>
               <th className="p-3.5 min-w-[160px]">Methodology</th>
               <th className="p-3.5 min-w-[150px]">Dataset</th>
+              <th className="p-3.5 min-w-[150px]">Metric</th>
+              <th className="p-3.5 min-w-[180px]">Result</th>
               <th className="p-3.5 min-w-[200px]">Limitations</th>
               <th className="p-3.5 min-w-[90px] text-right">Source</th>
             </tr>
@@ -92,7 +118,7 @@ export default function ComparisonTab({ comparison = [] }) {
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-700 dark:text-slate-300">
             {filtered.length === 0 ? (
               <tr>
-                <td colSpan={6} className="p-8 text-center text-slate-400 italic">
+                <td colSpan={8} className="p-8 text-center text-slate-400 italic">
                   No papers matching your filter
                 </td>
               </tr>
@@ -110,34 +136,24 @@ export default function ComparisonTab({ comparison = [] }) {
                     {p.year || '—'}
                   </td>
 
-                  <td className="p-3.5">
-                    {p.methodology && p.methodology !== 'Information unavailable' ? (
-                      <span className="font-medium text-indigo-600 dark:text-indigo-400">
-                        {p.methodology}
-                      </span>
-                    ) : (
-                      <span className="text-slate-400 italic">Unavailable in abstract</span>
-                    )}
+                  <td className="p-3.5 text-indigo-600 dark:text-indigo-400">
+                    {renderField(p, 'methodology')}
                   </td>
 
                   <td className="p-3.5">
-                    {p.dataset && p.dataset !== 'Information unavailable' ? (
-                      <span className="font-medium text-slate-800 dark:text-slate-200">
-                        {p.dataset}
-                      </span>
-                    ) : (
-                      <span className="text-slate-400 italic">Unavailable</span>
-                    )}
+                    {renderField(p, 'dataset')}
                   </td>
 
                   <td className="p-3.5">
-                    {p.limitations && p.limitations !== 'Information unavailable' ? (
-                      <span className="text-rose-600 dark:text-rose-400 font-medium">
-                        {p.limitations}
-                      </span>
-                    ) : (
-                      <span className="text-slate-400 italic">Verify in full text</span>
-                    )}
+                    {renderField(p, 'metric')}
+                  </td>
+
+                  <td className="p-3.5">
+                    {renderField(p, 'result')}
+                  </td>
+
+                  <td className="p-3.5">
+                    {renderField(p, 'limitations')}
                   </td>
 
                   <td className="p-3.5 text-right">
@@ -155,7 +171,7 @@ export default function ComparisonTab({ comparison = [] }) {
                     )}
                     <div className="mt-2">
                       <EvidenceBadge
-                        claimText={`${p.title || 'Research paper'}: methodology ${p.methodology || 'not reported'}; dataset ${p.dataset || 'not reported'}; limitations ${p.limitations || 'not reported'}.`}
+                        claimText={`${p.title || 'Research paper'}: methodology ${p.methodology || 'not reported'}; dataset ${p.dataset || 'not reported'}; metric ${p.metric || 'not reported'}; result ${p.result || 'not reported'}; limitations ${p.limitations || 'not reported'}.`}
                         category="paper_summary"
                         evidenceIds={p.supporting_evidence_ids || p.evidence_ids || []}
                         status={p.verification_status || p.evidence_status || 'unsupported'}
