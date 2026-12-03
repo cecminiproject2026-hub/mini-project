@@ -6,10 +6,7 @@ import secrets
 import smtplib
 from datetime import date, datetime, timedelta, timezone
 import hashlib
-from urllib.parse import urlparse
-
-from authlib.integrations.flask_client import OAuth
-from flask import Flask, g, jsonify, make_response, redirect, request, session, url_for
+from flask import Flask, g, jsonify, make_response, request
 from flask_cors import CORS
 import mysql.connector
 from werkzeug.exceptions import RequestEntityTooLarge
@@ -73,69 +70,16 @@ from services.project_feedback import (
 
 app = Flask(__name__)
 app.config.from_object(Config)
-app.config.update(
-    SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SAMESITE='Lax',
-)
 app.config['MAX_CONTENT_LENGTH'] = MAX_DOCUMENT_BYTES + 1024 * 1024
 CORS(app, origins=Config.CORS_ORIGINS.split(','), supports_credentials=True)
 logger = logging.getLogger(__name__)
-
-oauth = OAuth(app)
-if Config.OIDC_DISCOVERY_URL and Config.OIDC_CLIENT_ID and Config.OIDC_CLIENT_SECRET:
-    oauth.register(
-        name='oidc',
-        client_id=Config.OIDC_CLIENT_ID,
-        client_secret=Config.OIDC_CLIENT_SECRET,
-        server_metadata_url=Config.OIDC_DISCOVERY_URL,
-        client_kwargs={'scope': 'openid email profile'},
-    )
-
 
 def db():
     return mysql.connector.connect(**Config.MYSQL)
 
 
-def _oidc_configured():
-    secret_key = app.config.get('SECRET_KEY', '')
-    discovery = urlparse(Config.OIDC_DISCOVERY_URL)
-    callback = urlparse(Config.OIDC_REDIRECT_URI)
-    local_hosts = {'localhost', '127.0.0.1', '::1'}
-
-    def secure_oidc_url(parsed):
-        return (
-            parsed.scheme == 'https'
-            or (parsed.scheme == 'http' and parsed.hostname in local_hosts)
-        )
-
-    return bool(
-        Config.OIDC_DISCOVERY_URL
-        and Config.OIDC_CLIENT_ID
-        and Config.OIDC_CLIENT_SECRET
-        and Config.OIDC_REDIRECT_URI
-        and secure_oidc_url(discovery)
-        and secure_oidc_url(callback)
-        and len(secret_key) >= 32
-        and secret_key not in {'dev-only-change-me', 'change-me', 'replace-with-at-least-32-random-characters'}
-        and not secret_key.startswith('replace-with-')
-    )
-
-
 def _current_user():
-    user_id = session.get('user_id')
-    if not user_id:
-        return None
-    connection = db()
-    cursor = connection.cursor(dictionary=True)
-    try:
-        cursor.execute(
-            'SELECT id, email, display_name FROM users WHERE id=%s',
-            (user_id,),
-        )
-        return cursor.fetchone()
-    finally:
-        cursor.close()
-        connection.close()
+    return None
 
 
 def _project_membership(project_id, user_id):
@@ -170,32 +114,17 @@ def _record_activity(cursor, project_id, actor_id, action, target_type=None, tar
 
 
 def _initialize_project_owner(cursor, project_id):
-    current_user = getattr(g, 'current_user', None)
-    if not current_user:
-        if app.testing:
-            return
-        raise RuntimeError('Authenticated project owner is required.')
-    cursor.execute(
-        'INSERT INTO project_members(project_id, user_id, member_role, added_by) VALUES(%s, %s, %s, %s)',
-        (project_id, current_user['id'], 'owner', current_user['id']),
-    )
-    _record_activity(
-        cursor, project_id, current_user['id'], 'project_created',
-        'project', str(project_id), {},
-    )
+    return None
 
 
 @app.before_request
 def enforce_project_privacy():
-    if app.testing or request.method == 'OPTIONS':
+    if request.method == 'OPTIONS':
         return None
 
-    try:
-        current_user = _current_user()
-    except mysql.connector.Error:
-        logger.exception('Could not validate authenticated user')
-        return _error('authentication_unavailable', 'Authentication could not be verified.', 503)
-    g.current_user = current_user
+    g.current_user = None
+    return None
+
 
     path = request.path
     dataset_project_id = None
@@ -1207,6 +1136,8 @@ def health():
 
 @app.get('/api/auth/session')
 def auth_session():
+    return _error('not_found', 'Authentication is not available.', 404)
+    # Kept unreachable only to avoid changing the surrounding route layout.
     if not session.get('csrf_token'):
         session['csrf_token'] = secrets.token_urlsafe(32)
     user = None
@@ -1228,6 +1159,7 @@ def auth_session():
 
 @app.route('/api/auth/login', methods=['GET', 'POST'])
 def auth_login():
+    return _error('not_found', 'Authentication is not available.', 404)
     if not _oidc_configured():
         return _error('authentication_not_configured', 'OIDC authentication is not configured.', 503)
     invite_token = request.values.get('invite_token')
@@ -1261,6 +1193,7 @@ def auth_login():
 
 @app.get('/api/auth/callback')
 def auth_callback():
+    return _error('not_found', 'Authentication is not available.', 404)
     if not _oidc_configured():
         return _error('authentication_not_configured', 'OIDC authentication is not configured.', 503)
     try:
@@ -1380,6 +1313,7 @@ def auth_callback():
 
 @app.post('/api/auth/logout')
 def auth_logout():
+    return _error('not_found', 'Authentication is not available.', 404)
     csrf_response = _check_csrf()
     if csrf_response is not None:
         return csrf_response
